@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>期货跟单核对助手</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Live Status -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">📊</div>
+        <div>
+          <div class="brand-title">期货跟单核对助手 <span id="versionBadge" class="version-pill">v2.1</span></div>
+          <div class="brand-sub">本月 + 上月合并统计 · 精准锁定 13:10:15 / 19:10:15 · 自动排除 BTC / ETH / DOGE</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnStartLogin" class="btn btn-primary" title="如果已经登录但未自动触发，可点此立即开始">▶ 我已登录，开始采集</button>
+        <button id="btnScrapeCurrent" class="btn btn-soft" title="如果你已手动点进期货产品订单结算页面，点此直接开始抓本月+上月">⚡ 从当前页采集</button>
+        <button id="btnRescrape" class="btn btn-soft" title="重新点击刷新、本月、上月全量采集">🔄 重新采集</button>
+        <button id="btnImportExcel" class="btn btn-soft" title="直接选择本地下载好的本月/上月 .xlsx 或 .csv 导出文件秒级统计">📂 导入 Excel</button>
+        <input type="file" id="importFileInput" class="hidden" multiple accept=".xlsx,.csv,.xls" />
+        <button id="btnReopenBrowser" class="btn btn-ghost" title="如果后台浏览器被不小心关闭，可重新拉起">🌐 打开后台</button>
+        <button id="btnCheckUpdate" class="btn btn-ghost" title="检查 GitHub Releases 最新版本并一键在线升级">⬆ 检查更新</button>
+        <button id="btnSettings" class="btn btn-ghost">⚙ 规则设置</button>
+        <button id="btnDiagnostics" class="btn btn-ghost">🩺 页面诊断</button>
+      </div>
+    </header>
+
+    <!-- Online Auto-Update Banner (hidden unless new version available or downloading) -->
+    <section id="updateBanner" class="update-banner hidden">
+      <div class="update-banner-main">
+        <div class="update-info">
+          <div class="update-title" id="updateTitle">✨ 发现新版本</div>
+          <div class="update-notes" id="updateNotes"></div>
+        </div>
+        <div class="update-actions">
+          <button id="btnApplyUpdate" class="btn btn-primary btn-sm">🚀 一键在线更新并重启</button>
+          <button id="btnDismissUpdate" class="btn btn-ghost btn-xs">稍后</button>
+        </div>
+      </div>
+      <div id="updateProgressWrap" class="update-progress-wrap hidden">
+        <div class="update-progress-track">
+          <div id="updateProgressFill" class="update-progress-fill" style="width:0%"></div>
+        </div>
+        <span id="updateProgressLabel" class="update-progress-label">0%</span>
+      </div>
+    </section>
+
+    <!-- Live Status & Collapsible Logs -->
+    <section class="status-card" id="statusCard">
+      <div class="status-main">
+        <div class="status-left">
+          <span class="status-dot" id="statusDot"></span>
+          <span class="status-badge" id="statusStageBadge">启动中</span>
+          <span class="status-msg" id="statusMsg">正在初始化连接...</span>
+        </div>
+        <div class="status-right">
+          <span class="progress-pill" id="progressPill"></span>
+          <button id="btnToggleLog" class="btn-link">展开日志 ▾</button>
+        </div>
+      </div>
+
+      <div class="dataset-strip hidden" id="datasetStrip">
+        <div class="ds-item"><span class="ds-k">采集时间</span><strong id="dsTime">-</strong></div>
+        <div class="ds-item"><span class="ds-k">本月有效</span><strong class="text-blue" id="dsThisValid">0 笔</strong><small id="dsThisMeta"></small></div>
+        <div class="ds-item"><span class="ds-k">上月有效</span><strong class="text-blue" id="dsLastValid">0 笔</strong><small id="dsLastMeta"></small></div>
+        <div class="ds-item"><span class="ds-k">合并有效总计</span><strong class="text-green" id="dsTotalValid">0 笔</strong><small id="dsUniqueMembers"></small></div>
+        <div class="ds-item"><span class="ds-k">已排除 BTC/ETH/DOGE</span><strong class="text-muted" id="dsExcludedProd">0 笔</strong><small id="dsExcludedNames"></small></div>
+        <div class="ds-item"><span class="ds-k">非目标时间</span><strong class="text-muted" id="dsExcludedTime">0 笔</strong></div>
+      </div>
+
+      <div class="log-panel" id="logPanel">
+        <div class="log-list" id="logList"></div>
+      </div>
+    </section>
+
+    <!-- Workspace Navigation Tabs -->
+    <nav class="tabs-bar">
+      <button class="tab-btn active" data-tab="checker">📋 人工粘贴账号核对</button>
+      <button class="tab-btn" data-tab="allMembers">🏆 后台全量会员排行 <span class="tab-count" id="allMembersCount">0</span></button>
+    </nav>
+
+    <!-- Tab 1: Paste & Overlap Checker -->
+    <main id="tabChecker" class="checker-grid">
+      <!-- Left Paste Panel -->
+      <section class="card paste-panel">
+        <div class="card-head">
+          <div>
+            <h2>人工粘贴会员账号</h2>
+            <p class="hint">一行一个账号，支持直接 Ctrl+V 粘贴（自动清理空格与姓名备注）</p>
+          </div>
+          <button id="btnClearPaste" class="btn btn-xs btn-ghost">清空</button>
+        </div>
+
+        <div class="paste-controls">
+          <label class="inline-field">
+            <span>可跟上限</span>
+            <input type="number" id="inputMaxAllowed" value="10" min="1" max="999" />
+            <span>次</span>
+          </label>
+          <label class="inline-field">
+            <span>排序</span>
+            <select id="selectSortMode">
+              <option value="group_desc">按已跟次数降序</option>
+              <option value="input_order">保持粘贴原顺序</option>
+            </select>
+          </label>
+          <label class="checkbox-field" title="自动从含姓名/备注的行里提取手机号或账号">
+            <input type="checkbox" id="chkSmartExtract" checked />
+            <span>智能提取账号</span>
+          </label>
+        </div>
+
+        <textarea
+          id="pasteTextarea"
+          class="paste-textarea"
+          spellcheck="false"
+          placeholder="采集完成后光标会自动定位到这里，直接 Ctrl+V 粘贴即可，例如：&#10;13800138001&#10;13800138002&#10;13800138003&#10;13800138004"
+        ></textarea>
+
+        <div id="dupWarning" class="dup-warning hidden"></div>
+
+        <div class="paste-footer">
+          <span class="paste-meta" id="pasteMeta">已输入 0 个账号</span>
+          <button id="btnRunAnalyze" class="btn btn-primary">🔍 立即分析重叠</button>
+        </div>
+      </section>
+
+      <!-- Right Analysis Result Panel -->
+      <section class="card result-panel">
+        <!-- 4 KPI Summary Cards -->
+        <div class="kpi-row">
+          <button class="kpi-card kpi-over active-filter" data-group="all" id="kpiAll">
+            <div class="kpi-label">全部核对</div>
+            <div class="kpi-num" id="numAll">0</div>
+          </button>
+          <button class="kpi-card kpi-danger" data-group="over" id="kpiOver">
+            <div class="kpi-label">🔴 超出上限</div>
+            <div class="kpi-num" id="numOver">0</div>
+          </button>
+          <button class="kpi-card kpi-success" data-group="full" id="kpiFull">
+            <div class="kpi-label">🟢 已跟满</div>
+            <div class="kpi-num" id="numFull">0</div>
+          </button>
+          <button class="kpi-card kpi-warn" data-group="under" id="kpiUnder">
+            <div class="kpi-label">🟡 未跟满</div>
+            <div class="kpi-num" id="numUnder">0</div>
+          </button>
+          <button class="kpi-card kpi-muted" data-group="zero" id="kpiZero">
+            <div class="kpi-label">⚪ 未跟过 (0次)</div>
+            <div class="kpi-num" id="numZero">0</div>
+          </button>
+        </div>
+
+        <!-- Copy & Export Toolbar -->
+        <div class="result-toolbar">
+          <div class="format-switch">
+            <label class="radio-pill">
+              <input type="radio" name="copyFmt" value="simple" checked />
+              <span>简洁：账号，可跟10，已跟7</span>
+            </label>
+            <label class="radio-pill">
+              <input type="radio" name="copyFmt" value="detail" />
+              <span>详细：附超出/少跟及本月上月</span>
+            </label>
+          </div>
+          <div class="copy-btns">
+            <button id="btnCopyAll" class="btn btn-primary btn-sm">📋 复制全部结果</button>
+            <button id="btnCopyOver" class="btn btn-danger-soft btn-sm">复制超标</button>
+            <button id="btnCopyFull" class="btn btn-success-soft btn-sm">复制已满</button>
+            <button id="btnCopyUnder" class="btn btn-warn-soft btn-sm">复制未满</button>
+            <button id="btnExportCSV" class="btn btn-soft btn-sm">⬇ 导出 Excel</button>
+          </div>
+        </div>
+
+        <!-- Grouped Output List -->
+        <div id="resultContainer" class="result-container">
+          <div class="empty-state" id="emptyResultState">
+            <div class="empty-icon">✨</div>
+            <div class="empty-title">等待订单采集完成后粘贴账号</div>
+            <div class="empty-desc">支持实时分组展示：超标（如11次+）置顶警示、已跟满10次整齐排列、未跟满标明差几次，一键即可复制。</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Tab 2: All Scraped Members Ranking -->
+    <main id="tabAllMembers" class="card all-members-panel hidden">
+      <div class="all-members-toolbar">
+        <input type="text" id="memberSearchInput" class="search-input" placeholder="搜索会员账号..." />
+        <div class="filter-pills">
+          <button class="pill-btn active" data-mfilter="all">全部</button>
+          <button class="pill-btn" data-mfilter="over">🔴 仅看超标 (&gt;可跟上限)</button>
+          <button class="pill-btn" data-mfilter="full">🟢 仅看已跟满</button>
+          <button class="pill-btn" data-mfilter="under">🟡 仅看未跟满</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:60px">#</th>
+              <th>会员账号</th>
+              <th>状态判定</th>
+              <th>本月次数</th>
+              <th>上月次数</th>
+              <th>合并总计</th>
+              <th>标准文本</th>
+              <th style="width:100px">操作</th>
+            </tr>
+          </thead>
+          <tbody id="allMembersTbody"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <!-- Order Detail Modal -->
+  <div id="detailModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-head">
+        <h3 id="detailModalTitle">订单明细</h3>
+        <button class="modal-close" data-close="detailModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="detailModalSummary" class="detail-summary"></div>
+        <div class="table-wrap" style="max-height: 400px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>所属月份</th>
+                <th>产品名称</th>
+                <th>结束时间</th>
+                <th>采集页码</th>
+              </tr>
+            </thead>
+            <tbody id="detailModalTbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3>⚙ 采集与统计规则设置</h3>
+        <button class="modal-close" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body form-grid">
+        <label class="form-row">
+          <span>后台网址</span>
+          <input type="text" id="cfgTargetURL" />
+        </label>
+        <div class="form-row-2">
+          <label class="form-row">
+            <span>采集方式（推荐导出优先，速度提升10~50倍）</span>
+            <select id="cfgScrapeMode">
+              <option value="export_first">⚡ 导出文档优先（极速，失败自动翻页）</option>
+              <option value="pagination">📄 仅逐页翻页抓表格</option>
+            </select>
+          </label>
+          <label class="form-row">
+            <span>导出按钮文案</span>
+            <input type="text" id="cfgExportBtn" placeholder="导出" />
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label class="form-row">
+            <span>顶部菜单文案</span>
+            <input type="text" id="cfgTopMenu" />
+          </label>
+          <label class="form-row">
+            <span>左侧菜单文案</span>
+            <input type="text" id="cfgSideMenu" />
+          </label>
+        </div>
+        <div class="form-row-3">
+          <label class="form-row">
+            <span>刷新按钮文案</span>
+            <input type="text" id="cfgRefreshBtn" />
+          </label>
+          <label class="form-row">
+            <span>本月按钮文案</span>
+            <input type="text" id="cfgThisMonthBtn" />
+          </label>
+          <label class="form-row">
+            <span>上月按钮文案</span>
+            <input type="text" id="cfgLastMonthBtn" />
+          </label>
+        </div>
+        <label class="form-row">
+          <span>目标结束时间（英文逗号分隔，精确到秒）</span>
+          <input type="text" id="cfgTargetTimes" placeholder="13:10:15, 19:10:15" />
+        </label>
+        <label class="form-row">
+          <span>排除的产品名称（英文逗号分隔，不区分大小写）</span>
+          <input type="text" id="cfgExcludedProducts" placeholder="BTC, ETH, DOGE" />
+        </label>
+        <div class="form-row-3">
+          <label class="form-row">
+            <span>默认可跟上限次数</span>
+            <input type="number" id="cfgDefaultMax" min="1" max="999" />
+          </label>
+          <label class="form-row">
+            <span>导出超时等待 (秒)</span>
+            <input type="number" id="cfgExportTimeoutSec" min="10" max="300" step="5" />
+          </label>
+          <label class="form-row">
+            <span>翻页稳定等待 (毫秒)</span>
+            <input type="number" id="cfgPageWaitMs" min="150" max="5000" step="50" />
+          </label>
+        </div>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgAutoMaxPageSize" />
+          <span>自动将每页条数切换至最大（如 100 条/页），大幅加快多页抓取速度</span>
+        </label>
+        <div class="form-row-2">
+          <label class="form-row">
+            <span>在线更新 GitHub 仓库（owner/repo）</span>
+            <input type="text" id="cfgUpdateRepo" placeholder="qianshou330-cyber/contract-order-checker" />
+          </label>
+          <label class="form-row">
+            <span>自定义浏览器路径（留空自动使用 Edge/Chrome）</span>
+            <input type="text" id="cfgBrowserPath" placeholder="留空自动识别" />
+          </label>
+        </div>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgAutoCheckUpdate" />
+          <span>启动时自动检查 GitHub Releases 新版本（免 Token，更新自动保留本机 config.json）</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="settingsModal">取消</button>
+        <button id="btnSaveSettings" class="btn btn-primary">💾 保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Diagnostics Modal -->
+  <div id="diagModal" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-box modal-lg">
+      <div class="modal-head">
+        <h3>🩺 页面结构脱敏诊断（所有7位以上数字均已自动打码）</h3>
+        <button class="modal-close" data-close="diagModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="hint" style="margin-bottom:8px;">如果后台页面有改版导致某个按钮或列未被识别，请点击下方「复制诊断报告」发给开发者，5 秒即可精准适配。</p>
+        <pre id="diagOutput" class="diag-pre">正在读取当前浏览器页面结构...</pre>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="diagModal">关闭</button>
+        <button id="btnCopyDiag" class="btn btn-primary">📋 复制诊断报告</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

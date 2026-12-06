@@ -1,0 +1,97 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run static checks & unit tests
+        run: |
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          go test -count=1 -v ./internal/...
+
+      - name: Determine release version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build Windows x64 GUI executable & release manifest
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          bash build.sh
+
+      - name: Package Windows ZIP archive
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          cat << 'EOF' > dist/使用说明.txt
+          ================================================
+            期货跟单核对助手（Windows 单文件绿色版）
+          ================================================
+
+          1. 解压后双击「期货跟单核对助手.exe」即可运行（无需安装任何运行库）。
+          2. 首次运行请点击右上角「⚙ 规则设置」填写你的后台网址并保存（自动保存至同目录 config.json）。
+          3. 在自动打开的 Edge/Chrome 中人工完成登录，程序将自动导出并解析本月与上月全量 .xlsx，
+             排除 BTC/ETH/DOGE、精确匹配 13:10:15 与 19:10:15，完成后自动置顶弹出账号粘贴核对窗口。
+          4. 后续版本可在软件内点击「⬆ 检查更新」→「一键在线更新并重启」，自动保留本地 config.json。
+          EOF
+          python3 -c "
+          import zipfile, os
+          os.chdir('dist')
+          name = '期货跟单核对助手_${TAG}_Windows版.zip'
+          with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as zf:
+              zf.write('期货跟单核对助手.exe')
+              zf.write('使用说明.txt')
+          print('Created', name)
+          "
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/contract-order-checker-win64.exe" \
+              "dist/latest.json" \
+              "dist/期货跟单核对助手_${TAG}_Windows版.zip" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist/contract-order-checker-win64.exe" \
+              "dist/latest.json" \
+              "dist/期货跟单核对助手_${TAG}_Windows版.zip" \
+              --title "期货跟单核对助手 ${TAG}" \
+              --notes "自动构建发布 ${TAG}（支持软件内免 Token 一键在线更新与 SHA-256 校验，更新自动保留本机 config.json）。"
+          fi

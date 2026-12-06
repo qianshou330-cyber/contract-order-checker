@@ -1,0 +1,14 @@
+# Build outputs & release packages
+dist/
+*.exe
+*.exe.old
+*.exe.new
+*.zip
+
+# Local user configuration (NEVER commit real target URLs or private configs!)
+config.json
+
+# Editor / OS temp files
+.DS_Store
+Thumbs.db
+*.log
