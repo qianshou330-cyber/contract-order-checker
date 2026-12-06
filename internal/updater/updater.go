@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -294,8 +295,16 @@ func fetchFromGitHubAPI(ctx context.Context, client *http.Client, currentVersion
 	}, nil
 }
 
-// DownloadAndApply downloads the updated binary across mirrors, verifies PE magic + SHA-256,
-// and atomically swaps exePath (renaming the running exe to .old so Windows permits replacement without scripts).
+// ApplyResult tells the caller whether the executable was swapped immediately in place
+// or handed off to a verified staging binary in %TEMP% to complete replacement after exit.
+type ApplyResult struct {
+	Mode       string // "in_place" | "helper_handoff"
+	StagedPath string // Populated when Mode == "helper_handoff"
+}
+
+// DownloadAndApply downloads the updated binary into %TEMP% across mirrors, verifies PE magic + SHA-256,
+// tries fast in-place atomic swap (with retries & unique backup name), and automatically falls back
+// to "helper_handoff" when cloud sync or antivirus blocks renaming the currently running executable.
 func DownloadAndApply(
 	ctx context.Context,
 	exePath string,
@@ -303,12 +312,12 @@ func DownloadAndApply(
 	mirrors []string,
 	opts Options,
 	onProgress func(downloaded, total int64),
-) error {
+) (ApplyResult, error) {
 	if exePath == "" {
-		return errors.New("无法定位当前程序路径")
+		return ApplyResult{}, errors.New("无法定位当前程序路径")
 	}
 	if len(info.DownloadURLs) == 0 {
-		return errors.New("更新清单中缺少下载地址")
+		return ApplyResult{}, errors.New("更新清单中缺少下载地址")
 	}
 
 	client := opts.HTTPClient
@@ -327,35 +336,269 @@ func DownloadAndApply(
 		}
 	}
 
-	newPath := exePath + ".new"
-	oldPath := exePath + ".old"
-	_ = os.Remove(newPath)
+	// Stage 0: Download & strictly verify inside system %TEMP% first so cloud-synced folders are never disturbed during download.
+	stagedPath := filepath.Join(
+		os.TempDir(),
+		fmt.Sprintf("contract-order-checker-update-%s-%d-%d.exe", sanitizeVerToken(info.LatestVersion), os.Getpid(), time.Now().UnixNano()),
+	)
+	_ = os.Remove(stagedPath)
 
 	var dlErr error
 	downloadedOK := false
 	for _, u := range candidates {
-		dlErr = downloadVerifiedFile(ctx, client, u, newPath, info.SHA256, opts.VerifyPEHeader, onProgress)
+		dlErr = downloadVerifiedFile(ctx, client, u, stagedPath, info.SHA256, opts.VerifyPEHeader, onProgress)
 		if dlErr == nil {
 			downloadedOK = true
 			break
 		}
-		_ = os.Remove(newPath)
+		_ = os.Remove(stagedPath)
 	}
 	if !downloadedOK {
-		return fmt.Errorf("下载或校验更新包失败: %w", dlErr)
+		return ApplyResult{}, fmt.Errorf("下载或校验更新包失败: %w", dlErr)
 	}
 
-	// Atomically swap running executable: Windows permits renaming a running .exe on the same volume.
-	_ = os.Remove(oldPath)
-	if err := os.Rename(exePath, oldPath); err != nil {
-		_ = os.Remove(newPath)
-		return fmt.Errorf("重命名旧版程序失败（请确保程序放在有写入权限的目录，如桌面或 D 盘）: %w", err)
+	// Stage 1: Try fast in-place atomic swap (copy to same volume + unique .old.<pid> backup + 3 short retries).
+	if err := tryInPlaceSwap(stagedPath, exePath); err == nil {
+		_ = os.Remove(stagedPath)
+		return ApplyResult{Mode: "in_place"}, nil
 	}
+
+	// Stage 2: In-place rename of the running binary was denied (common inside cloud-synced desktop folders
+	// or under strict antivirus scanners). Keep the verified %TEMP% binary and hand off replacement to run
+	// right after this process exits cleanly.
+	return ApplyResult{
+		Mode:       "helper_handoff",
+		StagedPath: stagedPath,
+	}, nil
+}
+
+func sanitizeVerToken(v string) string {
+	v = strings.TrimSpace(v)
+	var b strings.Builder
+	for _, r := range v {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '.' || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "latest"
+	}
+	return b.String()
+}
+
+func tryInPlaceSwap(stagedPath, exePath string) error {
+	pid := os.Getpid()
+	newPath := fmt.Sprintf("%s.new.%d", exePath, pid)
+	oldPath := fmt.Sprintf("%s.old.%d", exePath, pid)
+	_ = os.Remove(newPath)
+	_ = os.Remove(oldPath)
+
+	if err := copyFileExact(stagedPath, newPath); err != nil {
+		_ = os.Remove(newPath)
+		return err
+	}
+
+	clearReadOnlyAttr(exePath)
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		renameErr = os.Rename(exePath, oldPath)
+		if renameErr == nil {
+			break
+		}
+	}
+	if renameErr != nil {
+		_ = os.Remove(newPath)
+		return renameErr
+	}
+
 	if err := os.Rename(newPath, exePath); err != nil {
-		// Roll back old binary so the user is never left without an executable!
+		// Roll back so the user is never left without an executable.
 		_ = os.Rename(oldPath, exePath)
 		_ = os.Remove(newPath)
-		return fmt.Errorf("替换新版程序失败（已自动回滚）: %w", err)
+		return err
+	}
+	return nil
+}
+
+// LaunchApplyHelper starts the verified %TEMP% executable in headless helper mode so it can wait for
+// waitPID to exit, replace targetExePath without running-image locks, and relaunch the updated app.
+func LaunchApplyHelper(stagedExePath, targetExePath string, waitPID int) error {
+	cmd := exec.Command(
+		stagedExePath,
+		"--apply-update-target", targetExePath,
+		"--wait-pid", strconv.Itoa(waitPID),
+	)
+	detachCmd(cmd)
+	return cmd.Start()
+}
+
+// RunApplyUpdateHelper executes inside the staged %TEMP% binary after the old process initiates shutdown.
+// It waits for waitPID to exit, replaces targetExePath using multi-strategy retries (atomic rename,
+// backup rename, and direct truncate overwrite for cloud-synced folders), verifies SHA-256, and launches targetExePath.
+func RunApplyUpdateHelper(selfExePath, targetExePath string, waitPID int) error {
+	return runApplyUpdateHelper(selfExePath, targetExePath, waitPID, true)
+}
+
+func runApplyUpdateHelper(selfExePath, targetExePath string, waitPID int, relaunchTarget bool) error {
+	if selfExePath == "" || targetExePath == "" {
+		return errors.New("缺少更新源或目标路径")
+	}
+	if waitPID > 0 {
+		waitProcessExit(waitPID, 15*time.Second)
+	}
+	// Give Windows kernel, cloud-sync minifilters, and AV scanners a brief moment to release handles.
+	time.Sleep(250 * time.Millisecond)
+
+	expectedSHA, err := fileSHA256(selfExePath)
+	if err != nil {
+		msg := fmt.Sprintf("读取新版暂存文件失败：%v", err)
+		showUpdateErrorDialog("期货跟单核对助手 - 在线更新失败", msg)
+		return errors.New(msg)
+	}
+
+	cleanupStaleArtifactsSync(targetExePath)
+
+	var lastErr error
+	replaced := false
+	for attempt := 0; attempt < 25; attempt++ {
+		if attempt > 0 {
+			time.Sleep(400 * time.Millisecond)
+		}
+		if err := replaceTargetFromSelf(selfExePath, targetExePath, expectedSHA); err == nil {
+			replaced = true
+			break
+		} else {
+			lastErr = err
+		}
+	}
+	if !replaced {
+		msg := fmt.Sprintf(
+			"替换新版程序失败（已重试 25 次）：%v\n\n建议将程序文件夹移至非云盘同步目录（如 D:\\期货跟单核对助手）后再试，或从网盘直接下载新版覆盖。",
+			lastErr,
+		)
+		showUpdateErrorDialog("期货跟单核对助手 - 在线更新失败", msg)
+		return fmt.Errorf("helper replace failed: %w", lastErr)
+	}
+
+	if relaunchTarget {
+		if err := RelaunchSelf(targetExePath, "--cleanup-temp", selfExePath); err != nil {
+			msg := fmt.Sprintf("新版程序已替换成功，但自动拉起失败（请手动双击打开）：%v", err)
+			showUpdateErrorDialog("期货跟单核对助手 - 请手动启动新版", msg)
+			return err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
+}
+
+func replaceTargetFromSelf(selfExePath, targetExePath, expectedSHA string) error {
+	clearReadOnlyAttr(targetExePath)
+	pid := os.Getpid()
+
+	// Strategy A: Copy to same-folder temp file + atomic MoveFileExW replace.
+	stagedLocal := fmt.Sprintf("%s.staged.%d", targetExePath, pid)
+	_ = os.Remove(stagedLocal)
+	if err := copyFileExact(selfExePath, stagedLocal); err == nil {
+		if rErr := os.Rename(stagedLocal, targetExePath); rErr == nil {
+			if verifyFileSHA256(targetExePath, expectedSHA) == nil {
+				return nil
+			}
+		}
+		_ = os.Remove(stagedLocal)
+	}
+
+	// Strategy B: Move target out of the way to unique .old.<pid> then copy fresh file into place.
+	oldBackup := fmt.Sprintf("%s.old.%d", targetExePath, pid)
+	_ = os.Remove(oldBackup)
+	if err := os.Rename(targetExePath, oldBackup); err == nil {
+		if cErr := copyFileExact(selfExePath, targetExePath); cErr == nil {
+			if verifyFileSHA256(targetExePath, expectedSHA) == nil {
+				_ = os.Remove(oldBackup)
+				return nil
+			}
+		}
+		// Roll back if copy/verify failed.
+		_ = os.Remove(targetExePath)
+		_ = os.Rename(oldBackup, targetExePath)
+	}
+
+	// Strategy C: Direct in-place truncate overwrite (O_WRONLY|O_TRUNC).
+	// Cloud-synced folders often block Rename/Delete on reparse-point files while allowing standard file write!
+	if err := overwriteFileInPlace(selfExePath, targetExePath); err != nil {
+		return err
+	}
+	return verifyFileSHA256(targetExePath, expectedSHA)
+}
+
+func copyFileExact(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func overwriteFileInPlace(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func verifyFileSHA256(path, expected string) error {
+	got, err := fileSHA256(path)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(got, expected) {
+		return fmt.Errorf("替换后校验不一致: 期望 %s，实际 %s", expected, got)
 	}
 	return nil
 }
@@ -371,7 +614,7 @@ func downloadVerifiedFile(
 	if err != nil {
 		return err
 	}
-	req.Header.Set("User-Agent", "contract-order-checker-updater/2.1")
+	req.Header.Set("User-Agent", "contract-order-checker-updater/2.2")
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -446,27 +689,71 @@ func downloadVerifiedFile(
 	return nil
 }
 
-// CleanupOldBinary removes any leftover .old executable created by a prior self-update.
-func CleanupOldBinary(exePath string) {
-	if exePath == "" {
-		return
+func collectStaleArtifacts(exePath string, extraPaths ...string) []string {
+	targets := make([]string, 0, 8)
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || p == exePath || seen[p] {
+			return
+		}
+		seen[p] = true
+		targets = append(targets, p)
 	}
-	oldPath := exePath + ".old"
-	if _, err := os.Stat(oldPath); err != nil {
+
+	if exePath != "" {
+		add(exePath + ".old")
+		add(exePath + ".new")
+		for _, pat := range []string{exePath + ".old.*", exePath + ".new.*", exePath + ".staged.*"} {
+			matches, _ := filepath.Glob(pat)
+			for _, m := range matches {
+				add(m)
+			}
+		}
+	}
+	for _, ep := range extraPaths {
+		add(ep)
+	}
+	return targets
+}
+
+func cleanupStaleArtifactsSync(exePath string, extraPaths ...string) {
+	for _, p := range collectStaleArtifacts(exePath, extraPaths...) {
+		clearReadOnlyAttr(p)
+		_ = os.Remove(p)
+	}
+}
+
+// CleanupOldBinary removes any leftover .old / .new / .staged files and optional %TEMP% staging executables.
+func CleanupOldBinary(exePath string, extraPaths ...string) {
+	targets := collectStaleArtifacts(exePath, extraPaths...)
+	if len(targets) == 0 {
 		return
 	}
 	go func() {
-		for i := 0; i < 8; i++ {
-			if err := os.Remove(oldPath); err == nil || os.IsNotExist(err) {
-				return
+		remaining := targets
+		for i := 0; i < 12 && len(remaining) > 0; i++ {
+			next := remaining[:0]
+			for _, p := range remaining {
+				if _, err := os.Stat(p); os.IsNotExist(err) {
+					continue
+				}
+				clearReadOnlyAttr(p)
+				if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+					next = append(next, p)
+				}
 			}
-			time.Sleep(400 * time.Millisecond)
+			remaining = next
+			if len(remaining) > 0 {
+				time.Sleep(400 * time.Millisecond)
+			}
 		}
 	}()
 }
 
 // RelaunchSelf starts the newly replaced executable in a detached subprocess.
-func RelaunchSelf(exePath string) error {
-	cmd := exec.Command(exePath)
+func RelaunchSelf(exePath string, args ...string) error {
+	cmd := exec.Command(exePath, args...)
+	detachCmd(cmd)
 	return cmd.Start()
 }

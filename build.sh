@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
 
-VERSION="${VERSION:-2.2.1}"
+VERSION="${VERSION:-2.2.2}"
 VERSION="${VERSION#v}"
 REPO="${REPO:-qianshou330-cyber/contract-order-checker}"
-NOTES="${RELEASE_NOTES:-1. 取消登录后自动采集本月与上月数据：手动登录成功后进入「已登录 · 待命」状态并自动置顶窗口\n2. 登录后点击「💎 采集当天增值订单」才会自动采集当天 20:05/21:05 数据（绝不翻上月）；如需常规核对可按需点击「📋 采集本月+上月」\n3. 新增未登录前点击采集的快速防误触提示，顶栏按钮布局更清晰}"
+NOTES="${RELEASE_NOTES:-1. 彻底修复云盘同步桌面目录或杀软占用导致在线更新报 Access is denied 的问题\n2. 升级双阶段安全自更新：先在系统临时目录下载并完成 SHA-256 校验，原地改名受阻时自动切换纯 Go 无黑框退出接力替换（含重试与原地覆写容错），全程保留本机 config.json\n3. 保留登录后「已登录 · 待命」按需点击「💎 采集当天增值订单」或「📋 采集本月+上月」全部特性}"
 
 ASSET_NAME="contract-order-checker-win64.exe"
 OUT_ASCII="dist/${ASSET_NAME}"

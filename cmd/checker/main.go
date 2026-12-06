@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -131,7 +132,7 @@ func (a *appController) applyUpdate() error {
 			Info:    &infoCopy,
 		})
 
-		err := updater.DownloadAndApply(
+		applyRes, err := updater.DownloadAndApply(
 			a.rootCtx,
 			a.exePath,
 			infoCopy,
@@ -162,6 +163,28 @@ func (a *appController) applyUpdate() error {
 				Message: "在线更新失败：" + err.Error(),
 				Info:    &infoCopy,
 			})
+			return
+		}
+
+		if applyRes.Mode == "helper_handoff" {
+			a.setUpdateStatus(updater.UpdateStatus{
+				State:       "restarting",
+				Message:     fmt.Sprintf("v%s 校验通过（检测到目录占用，已切换安全退出替换模式），正在自动替换并重启新版...", infoCopy.LatestVersion),
+				ProgressPct: 100,
+				Info:        &infoCopy,
+			})
+			time.Sleep(450 * time.Millisecond)
+			if err := updater.LaunchApplyHelper(applyRes.StagedPath, a.exePath, os.Getpid()); err != nil {
+				a.setUpdateStatus(updater.UpdateStatus{
+					State:   "error",
+					Error:   err.Error(),
+					Message: "启动更新接力程序失败：" + err.Error(),
+					Info:    &infoCopy,
+				})
+				return
+			}
+			time.Sleep(250 * time.Millisecond)
+			a.rootCancel()
 			return
 		}
 
@@ -313,14 +336,45 @@ func (a *appController) popupCheckerWindow() {
 	}
 }
 
+func parseInternalUpdateArgs(args []string) (applyTarget string, waitPID int, cleanupTemp string) {
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--apply-update-target":
+			if i+1 < len(args) {
+				applyTarget = args[i+1]
+				i++
+			}
+		case "--wait-pid":
+			if i+1 < len(args) {
+				waitPID, _ = strconv.Atoi(args[i+1])
+				i++
+			}
+		case "--cleanup-temp":
+			if i+1 < len(args) {
+				cleanupTemp = args[i+1]
+				i++
+			}
+		}
+	}
+	return
+}
+
 func main() {
+	exePath, _ := os.Executable()
+	applyTarget, waitPID, cleanupTemp := parseInternalUpdateArgs(os.Args[1:])
+	if applyTarget != "" {
+		if err := updater.RunApplyUpdateHelper(exePath, applyTarget, waitPID); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	rootCtx, rootCancel := context.WithCancel(sigCtx)
 	defer rootCancel()
 
-	exePath, _ := os.Executable()
-	updater.CleanupOldBinary(exePath)
+	updater.CleanupOldBinary(exePath, cleanupTemp)
 
 	cfgPath := config.DefaultConfigPath()
 	cfg, _ := config.Load(cfgPath)
