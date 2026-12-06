@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
 
-VERSION="${VERSION:-2.1.0}"
+VERSION="${VERSION:-2.2.0}"
 VERSION="${VERSION#v}"
 REPO="${REPO:-qianshou330-cyber/contract-order-checker}"
-NOTES="${RELEASE_NOTES:-1. 支持后台导出 .xlsx 全量极速解析（自动点击确认弹窗 + 总条数完整性校验 + 异常自动降级翻页）\n2. 支持软件内免 Token 一键在线更新（多镜像加速 + SHA-256 严格校验 + 保留本机 config.json）\n3. 支持顶栏直接导入本地 Excel/CSV 文件秒算核对}"
+NOTES="${RELEASE_NOTES:-1. 默认回归纯翻页智能采集（不再点击无权限的「导出」按钮，支持自动切换每页最大条数加速翻页）\n2. 新增「💎 增值订单查询（偷跟核查）」：仅查当天（周六/周日及内置2025-2027中国官方法定节假日）结束时间 20:05 与 21:05 全品种订单，支持日期早停极速采集\n3. 粘贴合规白名单后自动反查所有偷跟增值订单人群，按累加「交易金额」降序展示并支持一键复制与导出 Excel}"
 
 ASSET_NAME="contract-order-checker-win64.exe"
 OUT_ASCII="dist/${ASSET_NAME}"

@@ -1,168 +1,20 @@
 package mockserver
 
 import (
-	"archive/zip"
-	"bytes"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 )
 
-type mockOrder struct {
-	Acc        string
-	Prod       string
-	End        string
-	Scientific bool
-	SerialDate bool
-}
-
-func thisMonthOrders() []mockOrder {
-	rows := []mockOrder{
-		// 13800138001: 6 valid (incl. 2 at identical 13:10:15 slot + scientific notation & serial date coverage)
-		{Acc: "13800138001", Prod: "XAU", End: "2026-12-05 13:10:15", Scientific: true},
-		{Acc: "13800138001", Prod: "USOIL", End: "2026-12-05 13:10:15"},
-		{Acc: "13800138001", Prod: "XAG", End: "2026-12-04 19:10:15", SerialDate: true},
-		{Acc: "13800138001", Prod: "GBPUSD", End: "2026-12-03 13:10:15"},
-		{Acc: "13800138001", Prod: "EURUSD", End: "2026-12-02 19:10:15"},
-		{Acc: "13800138001", Prod: "XAU", End: "2026-12-01 13:10:15"},
-		// Excluded rows for 13800138001
-		{Acc: "13800138001", Prod: "BTC", End: "2026-12-05 19:10:15"},
-		{Acc: "13800138001", Prod: "ETH/USDT", End: "2026-12-05 13:10:15"},
-		{Acc: "13800138001", Prod: "XAU", End: "2026-12-05 13:10:14"},
-	}
-	// 13800138002: 6 valid this month
-	for i := 1; i <= 6; i++ {
-		t := "19:10:15"
-		if i%2 == 1 {
-			t = "13:10:15"
-		}
-		rows = append(rows, mockOrder{Acc: "13800138002", Prod: "XAU", End: fmt.Sprintf("2026-12-0%d %s", i, t)})
-	}
-	// 13800138003: 4 valid this month
-	for i := 1; i <= 4; i++ {
-		rows = append(rows, mockOrder{Acc: "13800138003", Prod: "XAG", End: fmt.Sprintf("2026-12-0%d 19:10:15", i)})
-	}
-	// 13800138004: only excluded rows (DOGE + wrong second)
-	rows = append(rows,
-		mockOrder{Acc: "13800138004", Prod: "DOGE", End: "2026-12-05 19:10:15"},
-		mockOrder{Acc: "13800138004", Prod: "XAU", End: "2026-12-05 19:10:16"},
-	)
-	return rows
-}
-
-func lastMonthOrders() []mockOrder {
-	var rows []mockOrder
-	// 13800138001: 5 valid last month -> total 11
-	for i := 10; i < 15; i++ {
-		rows = append(rows, mockOrder{Acc: "13800138001", Prod: "XAU", End: fmt.Sprintf("2026-11-%d 13:10:15", i)})
-	}
-	// 13800138002: 4 valid last month -> total 10
-	for i := 10; i < 14; i++ {
-		rows = append(rows, mockOrder{Acc: "13800138002", Prod: "USOIL", End: fmt.Sprintf("2026-11-%d 19:10:15", i)})
-	}
-	// 13800138003: 3 valid last month -> total 7
-	for i := 20; i < 23; i++ {
-		rows = append(rows, mockOrder{Acc: "13800138003", Prod: "XAU", End: fmt.Sprintf("2026-11-%d 13:10:15", i)})
-	}
-	// Excluded last month
-	rows = append(rows, mockOrder{Acc: "13800138004", Prod: "btc", End: "2026-11-18 13:10:15"})
-	return rows
-}
-
-// BuildMockXLSX produces a real OOXML .xlsx file simulating RuoYi's ExcelUtil export.
-func BuildMockXLSX(orders []mockOrder) []byte {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	add := func(name, content string) {
-		w, _ := zw.Create(name)
-		_, _ = w.Write([]byte(content))
-	}
-
-	add("[Content_Types].xml", `<?xml version="1.0" encoding="UTF-8"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-</Types>`)
-	add("xl/workbook.xml", `<?xml version="1.0" encoding="UTF-8"?>
-<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <sheets><sheet name="期货产品订单结算" sheetId="1" r:id="rId1"/></sheets>
-</workbook>`)
-	add("xl/_rels/workbook.xml.rels", `<?xml version="1.0" encoding="UTF-8"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
-</Relationships>`)
-	add("xl/styles.xml", `<?xml version="1.0" encoding="UTF-8"?>
-<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
-  <numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/></numFmts>
-  <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164"/></cellXfs>
-</styleSheet>`)
-
-	var sb strings.Builder
-	sb.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>`)
-	// Row 1 banner, Row 2 actual headers (testing multi-row header detection!)
-	sb.WriteString(`<row r="1"><c r="A1" t="inlineStr"><is><t>期货产品订单结算数据</t></is></c></row>`)
-	sb.WriteString(`<row r="2">` +
-		`<c r="A2" t="inlineStr"><is><t>代理线</t></is></c>` +
-		`<c r="B2" t="inlineStr"><is><t>会员账号</t></is></c>` +
-		`<c r="C2" t="inlineStr"><is><t>产品名称</t></is></c>` +
-		`<c r="D2" t="inlineStr"><is><t>实际买入时间</t></is></c>` +
-		`<c r="E2" t="inlineStr"><is><t>买入时间</t></is></c>` +
-		`<c r="F2" t="inlineStr"><is><t>结束时间</t></is></c>` +
-		`</row>`)
-
-	for i, o := range orders {
-		r := i + 3
-		sb.WriteString(fmt.Sprintf(`<row r="%d">`, r))
-		sb.WriteString(fmt.Sprintf(`<c r="A%d" t="inlineStr"><is><t>代理A线</t></is></c>`, r))
-		if o.Scientific && o.Acc == "13800138001" {
-			sb.WriteString(fmt.Sprintf(`<c r="B%d"><v>1.3800138001E10</v></c>`, r))
-		} else {
-			sb.WriteString(fmt.Sprintf(`<c r="B%d" t="inlineStr"><is><t>%s</t></is></c>`, r, o.Acc))
-		}
-		sb.WriteString(fmt.Sprintf(`<c r="C%d" t="inlineStr"><is><t>%s</t></is></c>`, r, o.Prod))
-		sb.WriteString(fmt.Sprintf(`<c r="D%d" t="inlineStr"><is><t>2026-12-05 18:00:00</t></is></c>`, r))
-		sb.WriteString(fmt.Sprintf(`<c r="E%d" t="inlineStr"><is><t>2026-12-05 19:10:00</t></is></c>`, r))
-		if o.SerialDate && o.End == "2026-12-04 19:10:15" {
-			// 2026-12-04 19:10:15 -> days 46360 + 69015/86400
-			sb.WriteString(fmt.Sprintf(`<c r="F%d" s="1"><v>%.16f</v></c>`, r, 46360.0+69015.0/86400.0))
-		} else {
-			sb.WriteString(fmt.Sprintf(`<c r="F%d" t="inlineStr"><is><t>%s</t></is></c>`, r, o.End))
-		}
-		sb.WriteString(`</row>`)
-	}
-	sb.WriteString(`</sheetData></worksheet>`)
-	add("xl/worksheets/sheet1.xml", sb.String())
-	_ = zw.Close()
-	return buf.Bytes()
-}
-
-// NewRuoYiElementUIServer starts a mock admin backend faithfully replicating 模拟合约管理系统 (RuoYi-Vue + ElementUI),
-// complete with login page, TopNav, Left Sidebar, decoy TagsView chip, split header/body el-table, decoy el-table__fixed,
-// loading overlay, multi-page pagination, AND real .xlsx export with RuoYi .el-message-box confirmation dialog.
+// NewRuoYiElementUIServer starts a mock admin backend faithfully replicating RuoYi-Vue + ElementUI:
+// login page, TopNav, Left Sidebar, decoy TagsView chip, split header/body el-table with 交易金额 column,
+// decoy el-table__fixed, loading overlay, multi-page pagination, wrapped account numbers,
+// regular 13:10:15 / 19:10:15 orders, AND weekend (2026-12-05) 20:05 / 21:05 value-added orders (all products).
 func NewRuoYiElementUIServer() *httptest.Server {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/index", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = fmt.Fprint(w, ruoyiHTML)
-	})
-	mux.HandleFunc("/api/export", func(w http.ResponseWriter, r *http.Request) {
-		month := r.URL.Query().Get("month")
-		partial := r.URL.Query().Get("partial") == "1"
-		var rows []mockOrder
-		if month == "last" {
-			rows = lastMonthOrders()
-		} else {
-			rows = thisMonthOrders()
-		}
-		if partial && len(rows) > 5 {
-			rows = rows[:5] // Simulate broken backend exporting only current page (5 rows)
-		}
-		xlsx := BuildMockXLSX(rows)
-		w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="orders_%s.xlsx"`, month))
-		_, _ = w.Write(xlsx)
 	})
 	return httptest.NewServer(mux)
 }
@@ -217,9 +69,6 @@ const ruoyiHTML = `<!DOCTYPE html>
   .el-pager li.active { background: #409eff; color: #fff; }
   .el-select-dropdown { position: fixed; bottom: 50px; left: 300px; background: #fff; border: 1px solid #ccc; padding: 4px; z-index: 999; }
   .el-select-dropdown__item { padding: 4px 10px; cursor: pointer; }
-  .el-message-box__wrapper { position: fixed; inset: 0; background: rgba(0,0,0,0.4); display: flex; align-items: center; justify-content: center; z-index: 2000; }
-  .el-message-box { background: #fff; padding: 18px; border-radius: 6px; width: 380px; }
-  .el-message-box__btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 </style>
 </head>
 <body>
@@ -256,7 +105,8 @@ const ruoyiHTML = `<!DOCTYPE html>
           <div class="toolbar">
             <button class="el-button el-button--primary">搜索</button>
             <button class="el-button">重置</button>
-            <button class="el-button el-button--warning is-plain" onclick="openExportConfirm()"><span>导出</span></button>
+            <!-- Decoy Export button (no permission): v2.2+ MUST NEVER click this! -->
+            <button class="el-button el-button--warning is-plain" onclick="window.__exportClicked=true"><span>导出</span></button>
             <button class="el-button" onclick="refreshData()">刷新</button>
             <button class="el-button" onclick="switchMonth('this')">本月</button>
             <button class="el-button" onclick="switchMonth('last')">上月</button>
@@ -272,7 +122,7 @@ const ruoyiHTML = `<!DOCTYPE html>
                   <tr>
                     <th></th><th>代理线</th><th>会员账号</th><th>产品名称</th><th>交易方向</th>
                     <th>周期</th><th>杠杆</th><th>实际买入时间</th><th>买入时间</th><th>结束时间</th>
-                    <th>交易金额</th><th class="gutter"></th>
+                    <th>交易金额</th><th>开仓金额</th><th>平仓金额</th><th class="gutter"></th>
                   </tr>
                 </thead>
               </table>
@@ -313,48 +163,55 @@ const ruoyiHTML = `<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- RuoYi-Vue standard export confirmation MessageBox -->
-  <div id="exportConfirmBox" class="el-message-box__wrapper hidden">
-    <div class="el-message-box">
-      <div>是否确认导出所有期货产品订单结算数据项？</div>
-      <div class="el-message-box__btns">
-        <button class="el-button" onclick="closeExportConfirm()">取消</button>
-        <button class="el-button el-button--primary" onclick="confirmAndDownloadExport()">确定</button>
-      </div>
-    </div>
-  </div>
-
 <script>
+// Sorted newest date first (matching real admin backend!):
+// Page 1 & 2 (2026-12-05 Saturday): includes 4 value-added orders (20:05 & 21:05, incl. BTC/ETH/DOGE/XAU) + 2026-12-05 regular orders
+// Page 3..6 (2026-12-04 .. 2026-12-01): older dates -> Date Early-Stop should stop right on Page 3/4!
 const THIS_MONTH_ROWS = [];
-THIS_MONTH_ROWS.push({ acc: '1380013\n8001', prod: 'XAU', end: '2026-12-05 13:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'USOIL', end: '2026-12-05 13:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAG', end: '2026-12-04 19:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'GBPUSD', end: '2026-12-03 13:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'EURUSD', end: '2026-12-02 19:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-12-01 13:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'BTC', end: '2026-12-05 19:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'ETH/USDT', end: '2026-12-05 13:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-12-05 13:10:14' });
-for (let i = 1; i <= 6; i++) {
-  THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-0' + i + (i % 2 ? ' 13:10:15' : ' 19:10:15') });
-}
-for (let i = 1; i <= 4; i++) {
-  THIS_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAG', end: '2026-12-0' + i + ' 19:10:15' });
-}
-THIS_MONTH_ROWS.push({ acc: '13800138004', prod: 'DOGE', end: '2026-12-05 19:10:15' });
-THIS_MONTH_ROWS.push({ acc: '13800138004', prod: 'XAU', end: '2026-12-05 19:10:16' });
+
+// === 2026-12-05 (Saturday) Value-Added Orders (20:05 & 21:05, ALL products included!) ===
+THIS_MONTH_ROWS.push({ acc: '13800138008', prod: 'XAU',  end: '2026-12-05 21:05:15', amt: '42502.53' }); // Stealer #1
+THIS_MONTH_ROWS.push({ acc: '13800138009', prod: 'DOGE', end: '2026-12-05 21:05:59', amt: '18555.63' }); // Stealer #2 (part 2)
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'BTC',  end: '2026-12-05 20:05:15', amt: '15,191.12' }); // Authorized whitelist
+THIS_MONTH_ROWS.push({ acc: '1380013\n8009', prod: 'ETH', end: '2026-12-05 20:05:00', amt: '1888' });    // Stealer #2 (part 1)
+
+// === 2026-12-05 Regular Orders (13:10:15 / 19:10:15) + Excluded on 2026-12-05 ===
+THIS_MONTH_ROWS.push({ acc: '1380013\n8001', prod: 'XAU', end: '2026-12-05 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'USOIL', end: '2026-12-05 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'BTC', end: '2026-12-05 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'ETH/USDT', end: '2026-12-05 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-12-05 13:10:14', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138004', prod: 'DOGE', end: '2026-12-05 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138004', prod: 'XAU', end: '2026-12-05 19:10:16', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-05 13:10:15', amt: '1000' });
+
+// === Older dates (2026-12-04 .. 2026-12-01) -> strictly < 2026-12-05 ===
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAG', end: '2026-12-04 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138006', prod: 'BTC', end: '2026-12-04 20:05:15', amt: '9999' }); // Previous day 20:05 -> must NOT be counted for 2026-12-05!
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-04 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAG', end: '2026-12-04 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'GBPUSD', end: '2026-12-03 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-03 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAG', end: '2026-12-03 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'EURUSD', end: '2026-12-02 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-02 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAG', end: '2026-12-02 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-12-01 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-01 13:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '1380013\n8002', prod: 'XAU', end: '2026-12-01 19:10:15', amt: '1000' });
+THIS_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAG', end: '2026-12-01 19:10:15', amt: '1000' });
 
 const LAST_MONTH_ROWS = [];
 for (let i = 10; i < 15; i++) {
-  LAST_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-11-' + i + ' 13:10:15' });
+  LAST_MONTH_ROWS.push({ acc: '13800138001', prod: 'XAU', end: '2026-11-' + i + ' 13:10:15', amt: '1000' });
 }
 for (let i = 10; i < 14; i++) {
-  LAST_MONTH_ROWS.push({ acc: '13800138002', prod: 'USOIL', end: '2026-11-' + i + ' 19:10:15' });
+  LAST_MONTH_ROWS.push({ acc: '13800138002', prod: 'USOIL', end: '2026-11-' + i + ' 19:10:15', amt: '1000' });
 }
 for (let i = 20; i < 23; i++) {
-  LAST_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAU', end: '2026-11-' + i + ' 13:10:15' });
+  LAST_MONTH_ROWS.push({ acc: '13800138003', prod: 'XAU', end: '2026-11-' + i + ' 13:10:15', amt: '1000' });
 }
-LAST_MONTH_ROWS.push({ acc: '13800138004', prod: 'btc', end: '2026-11-18 13:10:15' });
+LAST_MONTH_ROWS.push({ acc: '13800138004', prod: 'btc', end: '2026-11-18 13:10:15', amt: '1000' });
 
 const state = { month: 'this', page: 1, pageSize: 5 };
 
@@ -384,36 +241,6 @@ function refreshData() {
   renderWithLoading();
 }
 
-function openExportConfirm() {
-  document.getElementById('exportConfirmBox').classList.remove('hidden');
-}
-
-function closeExportConfirm() {
-  document.getElementById('exportConfirmBox').classList.add('hidden');
-}
-
-async function confirmAndDownloadExport() {
-  closeExportConfirm();
-  const mask = document.getElementById('loadingMask');
-  mask.classList.remove('hidden');
-  const params = new URLSearchParams(window.location.search);
-  const partial = params.get('partial_export') === '1' ? '1' : '0';
-  const resp = await fetch('/api/export?month=' + state.month + '&partial=' + partial);
-  const blob = await resp.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'orders_' + state.month + '.xlsx';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => {
-    URL.revokeObjectURL(url);
-    mask.classList.add('hidden');
-  }, 120);
-}
-
-// Deliberately DO NOT reset state.page when switching month to test runner's auto-reset-to-page-1 logic!
 function switchMonth(m) {
   state.month = m;
   renderWithLoading();
@@ -460,7 +287,7 @@ function renderTable() {
     '<tr class="el-table__row">' +
     '<td><input type="checkbox"/></td><td>代理A线</td><td>' + r.acc + '</td><td>' + r.prod + '</td>' +
     '<td>卖空</td><td>15</td><td>1</td><td>2026-12-05 18:00:00</td><td>2026-12-05 19:10:00</td>' +
-    '<td>' + r.end + '</td><td>1000</td></tr>'
+    '<td>' + r.end + '</td><td>' + r.amt + '</td><td>43736.87</td><td>43417.00</td></tr>'
   ).join('');
   document.getElementById('tableBody').innerHTML = html;
   document.getElementById('fixedDecoyBody').innerHTML = html;
@@ -490,7 +317,6 @@ const layuiHostHTML = `<!DOCTYPE html>
   <div id="side" class="layui-side" style="display:none;">
     <a href="javascript:void(0)" onclick="openTab()">期货产品订单结算</a>
   </div>
-  <!-- Hidden decoy iframe that must be skipped -->
   <iframe id="decoyFrame" src="/decoy-frame" style="display:none;width:800px;height:400px;"></iframe>
   <iframe id="ordersFrame" src="about:blank" style="display:none;width:1000px;height:600px;"></iframe>
   <script>
@@ -507,9 +333,9 @@ const layuiHostHTML = `<!DOCTYPE html>
 const layuiDecoyFrameHTML = `<!DOCTYPE html>
 <html><body>
   <div class="layui-table-view">
-    <div class="layui-table-header"><table><thead><tr><th>会员账号</th><th>产品名称</th><th>结束时间</th></tr></thead></table></div>
+    <div class="layui-table-header"><table><thead><tr><th>会员账号</th><th>产品名称</th><th>结束时间</th><th>交易金额</th></tr></thead></table></div>
     <div class="layui-table-body layui-table-main"><table><tbody>
-      <tr><td>99999999999</td><td>XAU</td><td>2026-12-05 13:10:15</td></tr>
+      <tr><td>99999999999</td><td>XAU</td><td>2026-12-05 13:10:15</td><td>5000</td></tr>
     </tbody></table></div>
   </div>
 </body></html>
@@ -526,7 +352,7 @@ const layuiOrdersFrameHTML = `<!DOCTYPE html>
   </div>
   <div class="layui-table-view">
     <div class="layui-table-header">
-      <table><thead><tr><th>会员账号</th><th>产品名称</th><th>结束时间</th></tr></thead></table>
+      <table><thead><tr><th>会员账号</th><th>产品名称</th><th>结束时间</th><th>交易金额</th></tr></thead></table>
     </div>
     <div class="layui-table-body layui-table-main">
       <table><tbody id="tb"></tbody></table>
@@ -539,13 +365,13 @@ const layuiOrdersFrameHTML = `<!DOCTYPE html>
   <script>
     const data = {
       this: [
-        { a: '13800138005', p: 'XAU', t: '2026-12-01 13:10:15' },
-        { a: '13800138005', p: 'BTC', t: '2026-12-01 13:10:15' },
-        { a: '13800138005', p: 'XAG', t: '2026-12-02 19:10:15' }
+        { a: '13800138005', p: 'XAU', t: '2026-12-01 13:10:15', m: '1000' },
+        { a: '13800138005', p: 'BTC', t: '2026-12-01 13:10:15', m: '1000' },
+        { a: '13800138005', p: 'XAG', t: '2026-12-02 19:10:15', m: '1000' }
       ],
       last: [
-        { a: '13800138005', p: 'USOIL', t: '2026-11-15 19:10:15' },
-        { a: '13800138005', p: 'ETH', t: '2026-11-16 19:10:15' }
+        { a: '13800138005', p: 'USOIL', t: '2026-11-15 19:10:15', m: '1000' },
+        { a: '13800138005', p: 'ETH', t: '2026-11-16 19:10:15', m: '1000' }
       ]
     };
     let month = 'this', page = 1, pageSize = 2;
@@ -555,7 +381,7 @@ const layuiOrdersFrameHTML = `<!DOCTYPE html>
       const list = data[month];
       const pages = Math.ceil(list.length / pageSize);
       const slice = list.slice((page - 1) * pageSize, page * pageSize);
-      const html = slice.map(r => '<tr><td>' + r.a + '</td><td>' + r.p + '</td><td>' + r.t + '</td></tr>').join('');
+      const html = slice.map(r => '<tr><td>' + r.a + '</td><td>' + r.p + '</td><td>' + r.t + '</td><td>' + r.m + '</td></tr>').join('');
       document.getElementById('tb').innerHTML = html;
       document.getElementById('tbFixed').innerHTML = html;
       document.getElementById('pg').innerHTML =

@@ -13,16 +13,17 @@
       <div class="brand">
         <div class="brand-icon">📊</div>
         <div>
-          <div class="brand-title">期货跟单核对助手 <span id="versionBadge" class="version-pill">v2.1</span></div>
-          <div class="brand-sub">本月 + 上月合并统计 · 精准锁定 13:10:15 / 19:10:15 · 自动排除 BTC / ETH / DOGE</div>
+          <div class="brand-title">期货跟单核对助手 <span id="versionBadge" class="version-pill">v2.2</span></div>
+          <div class="brand-sub">纯翻页智能采集 · 常规跟单核对（13:10:15/19:10:15）· 增值订单偷跟核查（周末/节假日 20:05/21:05）</div>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <button id="btnStartLogin" class="btn btn-primary" title="如果已经登录但未自动触发，可点此立即开始">▶ 我已登录，开始采集</button>
-        <button id="btnScrapeCurrent" class="btn btn-soft" title="如果你已手动点进期货产品订单结算页面，点此直接开始抓本月+上月">⚡ 从当前页采集</button>
-        <button id="btnRescrape" class="btn btn-soft" title="重新点击刷新、本月、上月全量采集">🔄 重新采集</button>
-        <button id="btnImportExcel" class="btn btn-soft" title="直接选择本地下载好的本月/上月 .xlsx 或 .csv 导出文件秒级统计">📂 导入 Excel</button>
+        <button id="btnStartLogin" class="btn btn-primary" title="如果已经登录但未自动触发，可点此立即开始常规采集">▶ 我已登录，开始采集</button>
+        <button id="btnScrapeValueAdded" class="btn btn-violet" title="极速只查当天（周末/法定节假日）20:05 与 21:05 的增值订单，用于反查偷跟与偷跟金额">💎 采集当天增值订单</button>
+        <button id="btnScrapeCurrent" class="btn btn-soft" title="如果你已手动点进期货产品订单结算页面，点此直接开始翻页抓本月+上月">⚡ 从当前页采集</button>
+        <button id="btnRescrape" class="btn btn-soft" title="重新翻页采集本月+上月全量订单">🔄 重新采集</button>
+        <button id="btnImportExcel" class="btn btn-ghost" title="备用：直接导入本地 .xlsx 或 .csv 文件统计">📂 导入 Excel</button>
         <input type="file" id="importFileInput" class="hidden" multiple accept=".xlsx,.csv,.xls" />
         <button id="btnReopenBrowser" class="btn btn-ghost" title="如果后台浏览器被不小心关闭，可重新拉起">🌐 打开后台</button>
         <button id="btnCheckUpdate" class="btn btn-ghost" title="检查 GitHub Releases 最新版本并一键在线升级">⬆ 检查更新</button>
@@ -81,11 +82,12 @@
 
     <!-- Workspace Navigation Tabs -->
     <nav class="tabs-bar">
-      <button class="tab-btn active" data-tab="checker">📋 人工粘贴账号核对</button>
+      <button class="tab-btn active" data-tab="checker">📋 常规跟单核对（本月+上月）</button>
+      <button class="tab-btn tab-violet" data-tab="valueAdded">💎 增值订单查询（偷跟核查） <span class="tab-count" id="vaTabCount">0</span></button>
       <button class="tab-btn" data-tab="allMembers">🏆 后台全量会员排行 <span class="tab-count" id="allMembersCount">0</span></button>
     </nav>
 
-    <!-- Tab 1: Paste & Overlap Checker -->
+    <!-- Tab 1: Regular Paste & Overlap Checker -->
     <main id="tabChecker" class="checker-grid">
       <!-- Left Paste Panel -->
       <section class="card paste-panel">
@@ -133,7 +135,6 @@
 
       <!-- Right Analysis Result Panel -->
       <section class="card result-panel">
-        <!-- 4 KPI Summary Cards -->
         <div class="kpi-row">
           <button class="kpi-card kpi-over active-filter" data-group="all" id="kpiAll">
             <div class="kpi-label">全部核对</div>
@@ -157,7 +158,6 @@
           </button>
         </div>
 
-        <!-- Copy & Export Toolbar -->
         <div class="result-toolbar">
           <div class="format-switch">
             <label class="radio-pill">
@@ -178,7 +178,6 @@
           </div>
         </div>
 
-        <!-- Grouped Output List -->
         <div id="resultContainer" class="result-container">
           <div class="empty-state" id="emptyResultState">
             <div class="empty-icon">✨</div>
@@ -189,7 +188,132 @@
       </section>
     </main>
 
-    <!-- Tab 2: All Scraped Members Ranking -->
+    <!-- Tab 2: Value-Added Order Stealer Audit (Weekend/Holiday 20:05 & 21:05, Today Only) -->
+    <main id="tabValueAdded" class="va-shell hidden">
+      <section class="card va-context-card">
+        <div class="va-context-top">
+          <div class="va-date-controls">
+            <label class="inline-field">
+              <span>查询日期（默认当天）</span>
+              <input type="date" id="vaDateInput" />
+            </label>
+            <span id="vaDateBadge" class="va-date-badge">检查中...</span>
+            <label class="checkbox-field" title="工作日测试或特殊活动日可临时勾选">
+              <input type="checkbox" id="chkVaAllowNonHoliday" />
+              <span>允许查非节假日</span>
+            </label>
+          </div>
+          <div class="va-action-btns">
+            <button id="btnVaScrapeFull" class="btn btn-violet btn-sm">💎 采集当天增值订单</button>
+            <button id="btnVaScrapeCurrent" class="btn btn-soft btn-sm" title="若你已在期货产品订单结算页，直接从当前页翻页抓当天">⚡ 从当前页抓当天</button>
+          </div>
+        </div>
+        <div class="va-slot-strip" id="vaSlotStrip">
+          <div class="ds-item"><span class="ds-k">匹配规则</span><strong>周六 / 周日 / 法定节假日 · 20:05 &amp; 21:05（全品种含BTC/ETH/DOGE）</strong></div>
+          <div class="ds-item"><span class="ds-k">20:05 场次</span><strong class="text-blue" id="vaSlot2005">0 笔 / 0.00</strong></div>
+          <div class="ds-item"><span class="ds-k">21:05 场次</span><strong class="text-blue" id="vaSlot2105">0 笔 / 0.00</strong></div>
+          <div class="ds-item"><span class="ds-k">当天增值总计</span><strong class="text-green" id="vaTotalMatched">0 人 · 0 笔 · 0.00</strong></div>
+        </div>
+      </section>
+
+      <div class="checker-grid">
+        <!-- Left: Eligible Whitelist Paste Box -->
+        <section class="card paste-panel">
+          <div class="card-head">
+            <div>
+              <h2>粘贴可跟增值订单白名单</h2>
+              <p class="hint">粘贴「符合条件」的手机号；不在本名单但今天 20:05/21:05 下了单的账号，将全部判定为「偷跟人群」</p>
+            </div>
+            <button id="btnVaClear" class="btn btn-xs btn-ghost">清空</button>
+          </div>
+
+          <div class="paste-controls">
+            <label class="inline-field">
+              <span>排序</span>
+              <select id="selectVaSort">
+                <option value="amount_desc">按偷跟金额降序</option>
+                <option value="count_desc">按偷跟笔数降序</option>
+              </select>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="chkVaSmartExtract" checked />
+              <span>智能提取手机号</span>
+            </label>
+          </div>
+
+          <textarea
+            id="vaWhitelistTextarea"
+            class="paste-textarea"
+            spellcheck="false"
+            placeholder="把今天符合条件、允许跟增值订单的手机号粘贴到这里（一行一个），例如：&#10;13800138001&#10;13800138002&#10;&#10;（不粘贴时右侧会显示今天所有下单的会员，粘贴白名单后立即剔除合规人员，仅剩偷跟人群！）"
+          ></textarea>
+
+          <div id="vaDupWarning" class="dup-warning hidden"></div>
+
+          <div class="paste-footer">
+            <span class="paste-meta" id="vaPasteMeta">已输入白名单 0 人</span>
+            <button id="btnRunVaAudit" class="btn btn-danger">🚨 立即筛查偷跟人群</button>
+          </div>
+        </section>
+
+        <!-- Right: Stealers Result Panel -->
+        <section class="card result-panel">
+          <!-- Hero Red Stealer Summary -->
+          <div class="va-hero-row">
+            <div class="va-hero-card">
+              <div class="va-hero-label">🚨 偷跟增值订单人数</div>
+              <div class="va-hero-value" id="vaStealerCount">0 人</div>
+            </div>
+            <div class="va-hero-card">
+              <div class="va-hero-label">🧾 偷跟总笔数</div>
+              <div class="va-hero-value" id="vaStealerOrders">0 笔</div>
+            </div>
+            <div class="va-hero-card va-hero-money">
+              <div class="va-hero-label">💰 偷跟总金额（交易金额）</div>
+              <div class="va-hero-value" id="vaStealerAmount">0.00</div>
+            </div>
+          </div>
+
+          <!-- 3 Sub-Filter Cards -->
+          <div class="va-kpi-row">
+            <button class="kpi-card kpi-danger active-filter" data-vagroup="unauthorized" id="vaKpiStealers">
+              <div class="kpi-label">🚨 偷跟人群（不在白名单）</div>
+              <div class="kpi-num" id="vaNumStealers">0</div>
+            </button>
+            <button class="kpi-card kpi-success" data-vagroup="authorized" id="vaKpiAuthorized">
+              <div class="kpi-label">✅ 合规已跟（白名单内）</div>
+              <div class="kpi-num" id="vaNumAuthorized">0</div>
+            </button>
+            <button class="kpi-card kpi-muted" data-vagroup="unused" id="vaKpiUnused">
+              <div class="kpi-label">⚪ 白名单未下单</div>
+              <div class="kpi-num" id="vaNumUnused">0</div>
+            </button>
+          </div>
+
+          <!-- Copy & Export Toolbar -->
+          <div class="result-toolbar">
+            <span class="hint" style="font-weight:600;color:#334155;">偷跟导出与复制：</span>
+            <div class="copy-btns">
+              <button id="btnVaCopySimple" class="btn btn-danger btn-sm">📋 复制偷跟（账号+金额）</button>
+              <button id="btnVaCopyAccounts" class="btn btn-danger-soft btn-sm">仅复制偷跟账号</button>
+              <button id="btnVaCopyDetail" class="btn btn-soft btn-sm">复制详细版</button>
+              <button id="btnVaExportCSV" class="btn btn-soft btn-sm">⬇ 导出偷跟 Excel</button>
+            </div>
+          </div>
+
+          <!-- Results Container -->
+          <div id="vaResultContainer" class="result-container">
+            <div class="empty-state">
+              <div class="empty-icon">💎</div>
+              <div class="empty-title">请先点击「💎 采集当天增值订单」</div>
+              <div class="empty-desc">采集完成后粘贴符合条件的白名单手机号，程序将自动找出所有偷跟增值订单的会员账号与累加交易金额。</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- Tab 3: All Scraped Members Ranking -->
     <main id="tabAllMembers" class="card all-members-panel hidden">
       <div class="all-members-toolbar">
         <input type="text" id="memberSearchInput" class="search-input" placeholder="搜索会员账号..." />
@@ -220,7 +344,7 @@
     </main>
   </div>
 
-  <!-- Order Detail Modal -->
+  <!-- Order Detail Modal (shared by Regular & Value-Added orders) -->
   <div id="detailModal" class="modal hidden">
     <div class="modal-backdrop"></div>
     <div class="modal-box modal-lg">
@@ -235,10 +359,10 @@
             <thead>
               <tr>
                 <th>#</th>
-                <th>所属月份</th>
+                <th id="detailCol2Head">所属月份</th>
                 <th>产品名称</th>
                 <th>结束时间</th>
-                <th>采集页码</th>
+                <th id="detailCol5Head">页码</th>
               </tr>
             </thead>
             <tbody id="detailModalTbody"></tbody>
@@ -259,21 +383,8 @@
       <div class="modal-body form-grid">
         <label class="form-row">
           <span>后台网址</span>
-          <input type="text" id="cfgTargetURL" />
+          <input type="text" id="cfgTargetURL" placeholder="http://your-admin-host/index" />
         </label>
-        <div class="form-row-2">
-          <label class="form-row">
-            <span>采集方式（推荐导出优先，速度提升10~50倍）</span>
-            <select id="cfgScrapeMode">
-              <option value="export_first">⚡ 导出文档优先（极速，失败自动翻页）</option>
-              <option value="pagination">📄 仅逐页翻页抓表格</option>
-            </select>
-          </label>
-          <label class="form-row">
-            <span>导出按钮文案</span>
-            <input type="text" id="cfgExportBtn" placeholder="导出" />
-          </label>
-        </div>
         <div class="form-row-2">
           <label class="form-row">
             <span>顶部菜单文案</span>
@@ -298,22 +409,30 @@
             <input type="text" id="cfgLastMonthBtn" />
           </label>
         </div>
-        <label class="form-row">
-          <span>目标结束时间（英文逗号分隔，精确到秒）</span>
-          <input type="text" id="cfgTargetTimes" placeholder="13:10:15, 19:10:15" />
-        </label>
-        <label class="form-row">
-          <span>排除的产品名称（英文逗号分隔，不区分大小写）</span>
-          <input type="text" id="cfgExcludedProducts" placeholder="BTC, ETH, DOGE" />
-        </label>
-        <div class="form-row-3">
+        <div class="form-row-2">
+          <label class="form-row">
+            <span>常规目标结束时间（精确到秒）</span>
+            <input type="text" id="cfgTargetTimes" placeholder="13:10:15, 19:10:15" />
+          </label>
+          <label class="form-row">
+            <span>常规排除产品（不区分大小写）</span>
+            <input type="text" id="cfgExcludedProducts" placeholder="BTC, ETH, DOGE" />
+          </label>
+        </div>
+        <div class="form-row-2">
+          <label class="form-row">
+            <span>增值订单结束分钟（整分钟匹配，全品种）</span>
+            <input type="text" id="cfgVaEndMinutes" placeholder="20:05, 21:05" />
+          </label>
+          <label class="form-row">
+            <span>自定义补充节假日（YYYY-MM-DD，逗号分隔）</span>
+            <input type="text" id="cfgCustomHolidays" placeholder="已内置2025-2027官方节假日，可留空" />
+          </label>
+        </div>
+        <div class="form-row-2">
           <label class="form-row">
             <span>默认可跟上限次数</span>
             <input type="number" id="cfgDefaultMax" min="1" max="999" />
-          </label>
-          <label class="form-row">
-            <span>导出超时等待 (秒)</span>
-            <input type="number" id="cfgExportTimeoutSec" min="10" max="300" step="5" />
           </label>
           <label class="form-row">
             <span>翻页稳定等待 (毫秒)</span>
@@ -322,7 +441,7 @@
         </div>
         <label class="checkbox-field">
           <input type="checkbox" id="cfgAutoMaxPageSize" />
-          <span>自动将每页条数切换至最大（如 100 条/页），大幅加快多页抓取速度</span>
+          <span>自动将每页条数切换至最大（如 100 条/页），大幅减少翻页次数</span>
         </label>
         <div class="form-row-2">
           <label class="form-row">

@@ -292,6 +292,7 @@ func buildExtractTableScript(cfg config.Config) string {
 		"account": cfg.AccountColumns,
 		"product": cfg.ProductColumns,
 		"endTime": cfg.EndTimeColumns,
+		"amount":  cfg.AmountColumns,
 		"orderId": cfg.OrderIDColumns,
 	})
 
@@ -401,6 +402,7 @@ func buildExtractTableScript(cfg config.Config) string {
       account: findCol(colCfg.account, ['代理', '团队长', '推荐']),
       product: findCol(colCfg.product, ['ID', 'id', '编号']),
       endTime: findCol(colCfg.endTime, ['买入', '创建', '下单']),
+      amount: findCol(colCfg.amount || [], ['开仓', '平仓', '盈亏', '保证金', '手续费', '总计']),
       orderId: findCol(colCfg.orderId, ['产品', '会员', '用户'])
     };
 
@@ -513,11 +515,12 @@ func buildExtractTableScript(cfg config.Config) string {
     const acc = colMap.account >= 0 && tds[colMap.account] ? cleanAccountCell(tds[colMap.account]) : '';
     const prod = colMap.product >= 0 && tds[colMap.product] ? cleanCell(tds[colMap.product]) : '';
     const endT = colMap.endTime >= 0 && tds[colMap.endTime] ? cleanCell(tds[colMap.endTime]) : '';
+    const amt = colMap.amount >= 0 && tds[colMap.amount] ? cleanCell(tds[colMap.amount]) : '';
     const oid = colMap.orderId >= 0 && tds[colMap.orderId] ? cleanCell(tds[colMap.orderId]) : '';
     if (!acc && !prod && !endT) continue;
 
-    rows.push({ account: acc, product: prod, end_time: endT, order_id: oid });
-    fpParts.push(oid + '|' + acc + '|' + prod + '|' + endT);
+    rows.push({ account: acc, product: prod, end_time: endT, amount: amt, order_id: oid });
+    fpParts.push(oid + '|' + acc + '|' + prod + '|' + endT + '|' + amt);
   }
 
   const pg = readPagination();
@@ -595,46 +598,6 @@ func buildPaginationClickScript(action string) string {
 
   return { clicked: false, reason: 'unknown_action' };
 })()`, sharedJSUtils, string(act))
-}
-
-func buildConfirmExportDialogScript() string {
-	return fmt.Sprintf(`(() => {
-%s
-  if (!isFrameVisible()) return { clicked: false, reason: 'hidden_frame' };
-
-  // ElementUI / Element Plus MessageBox (standard RuoYi-Vue export confirmation popup)
-  const elBoxes = Array.from(document.querySelectorAll('.el-message-box__wrapper, .el-message-box, .el-dialog__wrapper')).filter(isElVisible);
-  for (const box of elBoxes) {
-    const primary = box.querySelector('.el-message-box__btns button.el-button--primary, .el-dialog__footer button.el-button--primary');
-    if (primary && isElVisible(primary) && !isDisabledEl(primary)) {
-      fireClick(primary);
-      return { clicked: true, matchedText: normText(primary.textContent), selector: 'el-message-box-primary' };
-    }
-    const confirmBtn = Array.from(box.querySelectorAll('button')).find(b =>
-      isElVisible(b) && !isDisabledEl(b) && /^(确定|确认|是|继续|导出)$/.test(normText(b.textContent))
-    );
-    if (confirmBtn) {
-      fireClick(confirmBtn);
-      return { clicked: true, matchedText: normText(confirmBtn.textContent), selector: 'el-message-box-text' };
-    }
-  }
-
-  // Layui layer confirm dialog
-  const layBtns = Array.from(document.querySelectorAll('.layui-layer-dialog .layui-layer-btn0, .layui-layer-btn .layui-layer-btn0')).filter(isElVisible);
-  if (layBtns.length > 0) {
-    fireClick(layBtns[0]);
-    return { clicked: true, matchedText: normText(layBtns[0].textContent), selector: 'layui-layer-btn0' };
-  }
-
-  // Ant Design confirm modal
-  const antBtns = Array.from(document.querySelectorAll('.ant-modal-confirm-btns button.ant-btn-primary')).filter(isElVisible);
-  if (antBtns.length > 0 && !isDisabledEl(antBtns[0])) {
-    fireClick(antBtns[0]);
-    return { clicked: true, matchedText: normText(antBtns[0].textContent), selector: 'ant-modal-confirm' };
-  }
-
-  return { clicked: false, reason: 'no_confirm_dialog' };
-})()`, sharedJSUtils)
 }
 
 func buildDiagnosticsScript(cfg config.Config) string {

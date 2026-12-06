@@ -276,6 +276,26 @@ func (a *appController) triggerScrape(fromCurrentPage bool) error {
 	return nil
 }
 
+func (a *appController) triggerValueAddedScrape(fromCurrentPage bool, targetDate string) error {
+	a.mu.Lock()
+	if a.waitCancel != nil {
+		a.waitCancel()
+		a.waitCancel = nil
+	}
+	if a.scrapeCancel != nil {
+		a.scrapeCancel()
+		a.scrapeCancel = nil
+	}
+	sCtx, sCancel := context.WithCancel(a.rootCtx)
+	a.scrapeCancel = sCancel
+	a.mu.Unlock()
+
+	go func() {
+		_ = a.runner.RunScrapeTodayValueAdded(sCtx, fromCurrentPage, targetDate)
+	}()
+	return nil
+}
+
 func (a *appController) popupCheckerWindow() {
 	if browser.BringWindowByTitleToFront(appWindowTitle) {
 		return
@@ -340,6 +360,9 @@ func main() {
 		},
 		Rescrape: func() error {
 			return ctrl.triggerScrape(false)
+		},
+		ScrapeValueAdded: func(fromCurrentPage bool, targetDate string) error {
+			return ctrl.triggerValueAddedScrape(fromCurrentPage, targetDate)
 		},
 		ReopenBrowser: func() error {
 			return ctrl.launchAndAttachTarget()

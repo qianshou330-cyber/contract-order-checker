@@ -14,7 +14,7 @@ import (
 	"contract-order-checker/test/mockserver"
 )
 
-func TestE2E_RuoYiElementUI_ExportExcelMode(t *testing.T) {
+func TestE2E_RuoYiElementUI_ValueAddedTodayStealers(t *testing.T) {
 	bp, err := browser.Locate("")
 	if err != nil {
 		t.Skipf("no chrome/edge found for E2E test: %v", err)
@@ -25,11 +25,10 @@ func TestE2E_RuoYiElementUI_ExportExcelMode(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.TargetURL = srv.URL + "/index"
-	cfg.ScrapeMode = "export_first"
+	cfg.AutoMaximizePageSize = false // 5 rows/page -> 6 pages total; 2026-12-05 rows end on page 3, page 4 is strictly older -> early stop!
 	cfg.PageWaitMs = 200
-	cfg.ExportTimeoutSec = 15
 
-	profileDir := filepath.Join(t.TempDir(), "ruoyi-export-profile")
+	profileDir := filepath.Join(t.TempDir(), "ruoyi-va-profile")
 	inst, err := browser.LaunchTargetBrowser(bp, cfg.TargetURL, profileDir, true)
 	if err != nil {
 		t.Fatalf("LaunchTargetBrowser: %v", err)
@@ -54,6 +53,11 @@ func TestE2E_RuoYiElementUI_ExportExcelMode(t *testing.T) {
 		_, _ = client.Call(context.Background(), "Browser.close", nil)
 		_ = client.Close()
 	}()
+
+	// Simulate login first
+	time.Sleep(500 * time.Millisecond)
+	_ = client.EvalJSON(ctx, 0, `document.getElementById('loginBtn').click()`, nil)
+	time.Sleep(300 * time.Millisecond)
 
 	completed := make(chan struct{}, 1)
 	runner := scraper.NewRunner(cfg, nil, func() {
@@ -61,124 +65,56 @@ func TestE2E_RuoYiElementUI_ExportExcelMode(t *testing.T) {
 	})
 	runner.AttachClient(client)
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- runner.WaitForLoginAndRun(ctx)
-	}()
-
-	// Simulate manual user login
-	time.Sleep(1500 * time.Millisecond)
-	var loginClicked bool
-	if err := client.EvalJSON(ctx, 0, `(() => { const b = document.getElementById('loginBtn'); if (b) { b.click(); return true; } return false; })()`, &loginClicked); err != nil || !loginClicked {
-		t.Fatalf("simulate login failed: err=%v clicked=%v", err, loginClicked)
-	}
-
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("ExportExcelMode failed: %v", err)
-		}
-	case <-ctx.Done():
-		t.Fatalf("timed out: %+v", runner.Snapshot())
+	// Scrape ONLY Saturday 2026-12-05 value-added orders
+	if err := runner.RunScrapeTodayValueAdded(ctx, false, "2026-12-05"); err != nil {
+		t.Fatalf("RunScrapeTodayValueAdded failed: %v", err)
 	}
 
 	select {
 	case <-completed:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("onComplete callback not fired")
+		t.Fatalf("onComplete callback not invoked")
+	}
+
+	// Verify Export button was NEVER clicked!
+	var exportClicked bool
+	_ = client.EvalJSON(ctx, 0, `!!window.__exportClicked`, &exportClicked)
+	if exportClicked {
+		t.Fatalf("scraper clicked unauthorized Export button!")
 	}
 
 	snap := runner.Snapshot()
-	if snap.DatasetSummary == nil || snap.DatasetSummary.ThisMonthSource != "导出文件" || snap.DatasetSummary.LastMonthSource != "导出文件" {
-		t.Fatalf("expected both months scraped via 导出文件, got summary=%+v logs=%+v", snap.DatasetSummary, snap.Logs)
+	if snap.ActiveTabHint != "valueAdded" {
+		t.Fatalf("expected ActiveTabHint=valueAdded, got %q", snap.ActiveTabHint)
+	}
+	if snap.ValueAddedSummary == nil {
+		t.Fatalf("expected ValueAddedSummary")
+	}
+	// Total pages is 6 (26 rows @ 5/page); 2026-12-05 ends on page 3, page 4 is all <= 2026-12-04 -> early stop at page 4 (< 6)!
+	if snap.ValueAddedSummary.PagesScraped >= 6 {
+		t.Fatalf("expected Date Early-Stop before scanning all 6 pages, got %d pages", snap.ValueAddedSummary.PagesScraped)
 	}
 
-	ds, ok := runner.Dataset()
+	vaDS, ok := runner.ValueAddedDataset("2026-12-05", false)
 	if !ok {
-		t.Fatalf("expected dataset")
+		t.Fatalf("expected ValueAddedDataset")
 	}
-	if ds.TotalRawRows != 34 || ds.ExcludedProductRows != 4 || ds.ExcludedTimeRows != 2 || ds.TotalValidRows != 28 {
-		t.Fatalf("unexpected export-mode counts: raw=%d exProd=%d exTime=%d valid=%d",
-			ds.TotalRawRows, ds.ExcludedProductRows, ds.ExcludedTimeRows, ds.TotalValidRows)
-	}
-
-	pasted := "13800138001\n13800138002\n13800138003\n13800138004"
-	rep := analyzer.AnalyzePastedAccounts(pasted, ds, 10, true, "group_desc")
-	if len(rep.Over) != 1 || rep.Over[0].SimpleLine != "13800138001，可跟10，已跟11" {
-		t.Fatalf("unexpected over group: %+v", rep.Over)
-	}
-	if len(rep.Full) != 1 || rep.Full[0].SimpleLine != "13800138002，可跟10，已跟10" {
-		t.Fatalf("unexpected full group: %+v", rep.Full)
-	}
-	if len(rep.Under) != 1 || rep.Under[0].SimpleLine != "13800138003，可跟10，已跟7" {
-		t.Fatalf("unexpected under group: %+v", rep.Under)
-	}
-	if len(rep.Zero) != 1 || rep.Zero[0].SimpleLine != "13800138004，可跟10，已跟0" {
-		t.Fatalf("unexpected zero group: %+v", rep.Zero)
-	}
-}
-
-func TestE2E_RuoYiElementUI_ExportPartialFallback(t *testing.T) {
-	bp, err := browser.Locate("")
-	if err != nil {
-		t.Skipf("no chrome/edge found for E2E test: %v", err)
+	if vaDS.MatchedOrders != 4 || vaDS.UniqueMembers != 3 || vaDS.TotalAmountText != "78137.28" {
+		t.Fatalf("unexpected value-added dataset: orders=%d members=%d amount=%s",
+			vaDS.MatchedOrders, vaDS.UniqueMembers, vaDS.TotalAmountText)
 	}
 
-	srv := mockserver.NewRuoYiElementUIServer()
-	defer srv.Close()
-
-	cfg := config.Default()
-	cfg.TargetURL = srv.URL + "/index?partial_export=1"
-	cfg.ScrapeMode = "export_first"
-	cfg.AutoMaximizePageSize = false
-	cfg.PageWaitMs = 200
-	cfg.ExportTimeoutSec = 15
-
-	profileDir := filepath.Join(t.TempDir(), "ruoyi-fallback-profile")
-	inst, err := browser.LaunchTargetBrowser(bp, cfg.TargetURL, profileDir, true)
-	if err != nil {
-		t.Fatalf("LaunchTargetBrowser: %v", err)
+	// Paste eligible whitelist (13800138001 ordered BTC 15191.12; 13800138002 did not order)
+	rep := analyzer.AuditValueAddedWhitelist("13800138001\n13800138002\n", vaDS, true, "amount_desc")
+	if rep.UnauthorizedCount != 2 || rep.UnauthorizedOrderCount != 3 || rep.UnauthorizedAmountText != "62946.16" {
+		t.Fatalf("unexpected stealer audit summary: count=%d orders=%d amount=%s",
+			rep.UnauthorizedCount, rep.UnauthorizedOrderCount, rep.UnauthorizedAmountText)
 	}
-	defer func() {
-		inst.Kill()
-		time.Sleep(250 * time.Millisecond)
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
-
-	target, err := cdp.WaitForPageTarget(ctx, inst.DebugPort, "127.0.0.1")
-	if err != nil {
-		t.Fatalf("WaitForPageTarget: %v", err)
+	if rep.Unauthorized[0].Account != "13800138008" || rep.Unauthorized[0].TotalAmountText != "42502.53" {
+		t.Fatalf("unexpected top stealer: %+v", rep.Unauthorized[0])
 	}
-	client, err := cdp.Connect(ctx, target.WebSocketDebuggerURL)
-	if err != nil {
-		t.Fatalf("cdp.Connect: %v", err)
-	}
-	defer func() {
-		_, _ = client.Call(context.Background(), "Browser.close", nil)
-		_ = client.Close()
-	}()
-
-	// Log in immediately
-	time.Sleep(500 * time.Millisecond)
-	_ = client.EvalJSON(ctx, 0, `document.getElementById('loginBtn').click()`, nil)
-	time.Sleep(300 * time.Millisecond)
-
-	runner := scraper.NewRunner(cfg, nil, nil)
-	runner.AttachClient(client)
-	if err := runner.RunScrape(ctx, false); err != nil {
-		t.Fatalf("RunScrape with partial export fallback failed: %v", err)
-	}
-
-	snap := runner.Snapshot()
-	if snap.DatasetSummary == nil || snap.DatasetSummary.ThisMonthSource != "翻页抓取" || snap.DatasetSummary.LastMonthSource != "翻页抓取" {
-		t.Fatalf("expected automatic fallback to 翻页抓取 on partial export, got %+v", snap.DatasetSummary)
-	}
-
-	ds, _ := runner.Dataset()
-	if ds.TotalValidRows != 28 {
-		t.Fatalf("expected full 28 valid rows after fallback pagination, got %d", ds.TotalValidRows)
+	if rep.Unauthorized[1].Account != "13800138009" || rep.Unauthorized[1].TotalAmountText != "20443.63" || rep.Unauthorized[1].OrderCount != 2 {
+		t.Fatalf("unexpected second stealer: %+v", rep.Unauthorized[1])
 	}
 }
 
@@ -193,8 +129,7 @@ func TestE2E_RuoYiElementUI_MultiPageAndLogin(t *testing.T) {
 
 	cfg := config.Default()
 	cfg.TargetURL = srv.URL + "/index"
-	cfg.ScrapeMode = "pagination"
-	cfg.AutoMaximizePageSize = false // Force multi-page traversal (5/page -> 5 pages this month, 3 pages last month)
+	cfg.AutoMaximizePageSize = false // 26 rows @ 5/page = 6 pages this month, 13 rows = 3 pages last month
 	cfg.PageWaitMs = 200
 
 	profileDir := filepath.Join(t.TempDir(), "ruoyi-profile")
@@ -255,21 +190,32 @@ func TestE2E_RuoYiElementUI_MultiPageAndLogin(t *testing.T) {
 		t.Fatalf("onComplete popup callback was not invoked")
 	}
 
-	var wrongTagsClick bool
+	// Verify neither TagsView decoy nor Export button was clicked
+	var wrongTagsClick, exportClicked bool
 	_ = client.EvalJSON(ctx, 0, `!!window.__wrongTagsClick`, &wrongTagsClick)
+	_ = client.EvalJSON(ctx, 0, `!!window.__exportClicked`, &exportClicked)
 	if wrongTagsClick {
 		t.Fatalf("scraper clicked decoy TagsView chip instead of left sidebar menu!")
+	}
+	if exportClicked {
+		t.Fatalf("scraper clicked unauthorized Export button!")
 	}
 
 	ds, ok := runner.Dataset()
 	if !ok {
 		t.Fatalf("expected dataset to be populated")
 	}
-	if ds.ThisMonthPages != 5 || ds.LastMonthPages != 3 || ds.TotalValidRows != 28 {
+	if ds.ThisMonthPages != 6 || ds.LastMonthPages != 3 || ds.TotalValidRows != 28 {
 		t.Fatalf("unexpected pagination counts: thisPages=%d lastPages=%d valid=%d", ds.ThisMonthPages, ds.LastMonthPages, ds.TotalValidRows)
 	}
 
-	// Test AutoMaximizePageSize = true path in pagination mode
+	// Verify ValueAddedDataset is ALSO instantly available from cached raw rows!
+	vaDS, vaOK := runner.ValueAddedDataset("2026-12-05", false)
+	if !vaOK || vaDS.MatchedOrders != 4 || vaDS.TotalAmountText != "78137.28" {
+		t.Fatalf("expected cached value-added dataset from regular scrape, got ok=%v orders=%d amt=%s", vaOK, vaDS.MatchedOrders, vaDS.TotalAmountText)
+	}
+
+	// Also verify AutoMaximizePageSize = true boosts pagination to 1 page per month
 	cfg.AutoMaximizePageSize = true
 	runner.UpdateConfig(cfg)
 	if err := runner.RunScrape(ctx, true); err != nil {
@@ -293,7 +239,6 @@ func TestE2E_LayuiNestedIframe_HiddenTabIgnored(t *testing.T) {
 	cfg := config.Default()
 	cfg.TargetURL = srv.URL + "/index"
 	cfg.PageWaitMs = 200
-	// Keep default export_first to also prove graceful fallback when a backend has no 导出 button!
 
 	profileDir := filepath.Join(t.TempDir(), "layui-profile")
 	inst, err := browser.LaunchTargetBrowser(bp, cfg.TargetURL, profileDir, true)

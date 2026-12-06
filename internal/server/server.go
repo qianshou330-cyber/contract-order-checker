@@ -27,6 +27,7 @@ type ActionHooks struct {
 	StartAfterLogin   func() error
 	ScrapeCurrentPage func() error
 	Rescrape          func() error
+	ScrapeValueAdded  func(fromCurrentPage bool, targetDate string) error
 	ReopenBrowser     func() error
 	OnConfigSaved     func(cfg config.Config)
 	GetUpdateStatus   func() updater.UpdateStatus
@@ -81,6 +82,7 @@ func New(runner *scraper.Runner, hooks ActionHooks) (*Server, error) {
 	mux.HandleFunc("/api/action/start-after-login", s.handleStartAfterLogin)
 	mux.HandleFunc("/api/action/scrape-current-page", s.handleScrapeCurrentPage)
 	mux.HandleFunc("/api/action/rescrape", s.handleRescrape)
+	mux.HandleFunc("/api/action/scrape-value-added", s.handleScrapeValueAdded)
 	mux.HandleFunc("/api/action/reopen-browser", s.handleReopenBrowser)
 	mux.HandleFunc("/api/update/status", s.handleUpdateStatus)
 	mux.HandleFunc("/api/update/check", s.handleUpdateCheck)
@@ -88,6 +90,9 @@ func New(runner *scraper.Runner, hooks ActionHooks) (*Server, error) {
 	mux.HandleFunc("/api/import-files", s.handleImportFiles)
 	mux.HandleFunc("/api/analyze", s.handleAnalyze)
 	mux.HandleFunc("/api/export.csv", s.handleExportCSV)
+	mux.HandleFunc("/api/value-added/date-check", s.handleValueAddedDateCheck)
+	mux.HandleFunc("/api/value-added/audit", s.handleValueAddedAudit)
+	mux.HandleFunc("/api/value-added/export.csv", s.handleValueAddedExportCSV)
 	mux.HandleFunc("/api/members", s.handleMembers)
 	mux.HandleFunc("/api/config", s.handleConfig)
 	mux.HandleFunc("/api/diagnostics", s.handleDiagnostics)
@@ -296,6 +301,90 @@ func (s *Server) handleRescrape(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleScrapeValueAdded(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if s.hooks.ScrapeValueAdded == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action unavailable"})
+		return
+	}
+	var req struct {
+		FromCurrentPage bool   `json:"from_current_page"`
+		TargetDate      string `json:"target_date"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := s.hooks.ScrapeValueAdded(req.FromCurrentPage, req.TargetDate); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleValueAddedDateCheck(w http.ResponseWriter, r *http.Request) {
+	dateStr := r.URL.Query().Get("date")
+	if dateStr == "" {
+		dateStr = time.Now().Format("2006-01-02")
+	}
+	info := analyzer.CheckValueAddedDate(dateStr, s.runner.Config().CustomHolidays)
+	writeJSON(w, http.StatusOK, info)
+}
+
+type valueAddedAuditRequest struct {
+	RawWhitelist    string `json:"raw_whitelist"`
+	TargetDate      string `json:"target_date"`
+	AllowNonHoliday bool   `json:"allow_non_holiday"`
+	SmartExtract    bool   `json:"smart_extract"`
+	SortBy          string `json:"sort_by"` // "amount_desc" | "count_desc"
+}
+
+func (s *Server) handleValueAddedAudit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req valueAddedAuditRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求参数解析失败: " + err.Error()})
+		return
+	}
+	ds, ok := s.runner.ValueAddedDataset(req.TargetDate, req.AllowNonHoliday)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "尚未采集订单数据，请先点击「💎 采集当天增值订单」或完成常规采集"})
+		return
+	}
+	rep := analyzer.AuditValueAddedWhitelist(req.RawWhitelist, ds, req.SmartExtract, req.SortBy)
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleValueAddedExportCSV(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req valueAddedAuditRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	ds, ok := s.runner.ValueAddedDataset(req.TargetDate, req.AllowNonHoliday)
+	if !ok {
+		http.Error(w, "no value-added dataset available", http.StatusBadRequest)
+		return
+	}
+	rep := analyzer.AuditValueAddedWhitelist(req.RawWhitelist, ds, req.SmartExtract, req.SortBy)
+	data, err := analyzer.ExportValueAddedCSV(rep)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	filename := fmt.Sprintf("value_added_stealers_%s.csv", rep.TargetDate)
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleReopenBrowser(w http.ResponseWriter, r *http.Request) {

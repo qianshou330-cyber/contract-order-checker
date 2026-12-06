@@ -586,6 +586,7 @@ func mapHeaderRow(row []xlsxCell, cfg config.Config) ([]string, map[string]int, 
 		"account": findColumnIdx(headers, cfg.AccountColumns, []string{"代理", "团队长", "推荐"}),
 		"product": findColumnIdx(headers, cfg.ProductColumns, []string{"ID", "id", "编号"}),
 		"endTime": findColumnIdx(headers, cfg.EndTimeColumns, []string{"买入", "创建", "下单"}),
+		"amount":  findColumnIdx(headers, cfg.AmountColumns, []string{"开仓", "平仓", "盈亏", "保证金", "手续费", "总计"}),
 		"orderId": findColumnIdx(headers, cfg.OrderIDColumns, []string{"产品", "会员", "用户"}),
 	}
 	score := 0
@@ -597,6 +598,9 @@ func mapHeaderRow(row []xlsxCell, cfg config.Config) ([]string, map[string]int, 
 	}
 	if colMap["endTime"] >= 0 {
 		score += 3
+	}
+	if colMap["amount"] >= 0 {
+		score += 1
 	}
 	if colMap["orderId"] >= 0 {
 		score += 1
@@ -648,6 +652,7 @@ func gridToOrders(grid [][]xlsxCell, format, monthLabel string, cfg config.Confi
 		acc := formatAccountFromSpreadsheet(getCell(bestColMap["account"]))
 		prod := strings.TrimSpace(getCell(bestColMap["product"]).Raw)
 		endT := formatEndTimeFromSpreadsheet(getCell(bestColMap["endTime"]))
+		amt := strings.TrimSpace(getCell(bestColMap["amount"]).Raw)
 		oid := strings.TrimSpace(getCell(bestColMap["orderId"]).Raw)
 
 		// Skip blank or summary footer rows (e.g. "合计")
@@ -665,6 +670,7 @@ func gridToOrders(grid [][]xlsxCell, format, monthLabel string, cfg config.Confi
 			Account:    acc,
 			Product:    prod,
 			EndTime:    endT,
+			Amount:     amt,
 		})
 	}
 

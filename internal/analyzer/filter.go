@@ -18,6 +18,7 @@ type RawOrderRow struct {
 	Account    string `json:"account"`
 	Product    string `json:"product"`
 	EndTime    string `json:"end_time"`
+	Amount     string `json:"amount,omitempty"`
 }
 
 // ValidOrder represents a filtered order that matched target end times and was not excluded.

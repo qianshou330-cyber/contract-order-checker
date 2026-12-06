@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -19,30 +18,34 @@ import (
 type Stage string
 
 const (
-	StageIdle              Stage = "idle"
-	StageLaunching         Stage = "launching"
-	StageWaitingLogin      Stage = "waiting_login"
-	StageNavigating        Stage = "navigating"
-	StageScrapingThisMonth Stage = "scraping_this_month"
-	StageScrapingLastMonth Stage = "scraping_last_month"
-	StageCompleted         Stage = "completed"
-	StageError             Stage = "error"
+	StageIdle               Stage = "idle"
+	StageLaunching          Stage = "launching"
+	StageWaitingLogin       Stage = "waiting_login"
+	StageNavigating         Stage = "navigating"
+	StageScrapingThisMonth  Stage = "scraping_this_month"
+	StageScrapingLastMonth  Stage = "scraping_last_month"
+	StageScrapingValueAdded Stage = "scraping_value_added"
+	StageCompleted          Stage = "completed"
+	StageError              Stage = "error"
 )
 
 // StatusSnapshot is sent to the desktop UI via SSE / REST.
 type StatusSnapshot struct {
-	Stage             Stage                   `json:"stage"`
-	Message           string                  `json:"message"`
-	ProgressText      string                  `json:"progress_text"`
-	BrowserConnected  bool                    `json:"browser_connected"`
-	PopupVersion      int                     `json:"popup_version"`
-	LastError         string                  `json:"last_error,omitempty"`
-	Logs              []LogEntry              `json:"logs"`
-	HasDataset        bool                    `json:"has_dataset"`
-	DatasetSummary    *DatasetSummaryPayload  `json:"dataset_summary,omitempty"`
+	Stage             Stage                     `json:"stage"`
+	Message           string                    `json:"message"`
+	ProgressText      string                    `json:"progress_text"`
+	BrowserConnected  bool                      `json:"browser_connected"`
+	PopupVersion      int                       `json:"popup_version"`
+	ActiveTabHint     string                    `json:"active_tab_hint,omitempty"` // "checker" | "valueAdded"
+	LastError         string                    `json:"last_error,omitempty"`
+	Logs              []LogEntry                `json:"logs"`
+	HasDataset        bool                      `json:"has_dataset"`
+	HasRawRows        bool                      `json:"has_raw_rows"`
+	DatasetSummary    *DatasetSummaryPayload    `json:"dataset_summary,omitempty"`
+	ValueAddedSummary *ValueAddedSummaryPayload `json:"value_added_summary,omitempty"`
 }
 
-// DatasetSummaryPayload provides lightweight dataset stats without dumping all raw orders in status polls.
+// DatasetSummaryPayload provides lightweight stats for regular monthly follow-count checking.
 type DatasetSummaryPayload struct {
 	ScrapedAt             string   `json:"scraped_at"`
 	ThisMonthSource       string   `json:"this_month_source"`
@@ -60,6 +63,22 @@ type DatasetSummaryPayload struct {
 	TotalValidRows        int      `json:"total_valid_rows"`
 	UniqueMembers         int      `json:"unique_members"`
 	ValidProductsFound    []string `json:"valid_products_found"`
+}
+
+// ValueAddedSummaryPayload summarizes today's (or selected date's) 20:05 & 21:05 value-added orders.
+type ValueAddedSummaryPayload struct {
+	ScrapedAt       string                   `json:"scraped_at"`
+	TargetDate      string                   `json:"target_date"`
+	DateInfo        analyzer.DateHolidayInfo `json:"date_info"`
+	PagesScraped    int                      `json:"pages_scraped"`
+	TodayRowsCount  int                      `json:"today_rows_count"`
+	MatchedOrders   int                      `json:"matched_orders"`
+	UniqueMembers   int                      `json:"unique_members"`
+	TotalAmountText string                   `json:"total_amount_text"`
+	Slot2005Orders  int                      `json:"slot_2005_orders"`
+	Slot2005Amount  string                   `json:"slot_2005_amount"`
+	Slot2105Orders  int                      `json:"slot_2105_orders"`
+	Slot2105Amount  string                   `json:"slot_2105_amount"`
 }
 
 // ImportedFile represents a locally uploaded Excel/CSV report for direct analysis.
@@ -103,20 +122,21 @@ type paginationInfo struct {
 }
 
 type tableExtractResult struct {
-	FoundTable      bool               `json:"foundTable"`
-	Framework       string             `json:"framework"`
-	Headers         []string           `json:"headers"`
-	ColMap          map[string]int     `json:"colMap"`
-	Rows            []extractedRow     `json:"rows"`
-	PageFingerprint string             `json:"pageFingerprint"`
-	Pagination      paginationInfo     `json:"pagination"`
-	Reason          string             `json:"reason"`
+	FoundTable      bool           `json:"foundTable"`
+	Framework       string         `json:"framework"`
+	Headers         []string       `json:"headers"`
+	ColMap          map[string]int `json:"colMap"`
+	Rows            []extractedRow `json:"rows"`
+	PageFingerprint string         `json:"pageFingerprint"`
+	Pagination      paginationInfo `json:"pagination"`
+	Reason          string         `json:"reason"`
 }
 
 type extractedRow struct {
 	Account string `json:"account"`
 	Product string `json:"product"`
 	EndTime string `json:"end_time"`
+	Amount  string `json:"amount"`
 	OrderID string `json:"order_id"`
 }
 
@@ -128,7 +148,8 @@ type pageSizeResult struct {
 	Reason   string `json:"reason"`
 }
 
-// Runner orchestrates browser login waiting, menu navigation, export/pagination scraping, and aggregation.
+// Runner orchestrates browser login waiting, menu navigation, pure-pagination scraping,
+// regular monthly order counting, and today-only value-added stealer auditing.
 type Runner struct {
 	mu              sync.RWMutex
 	cfg             config.Config
@@ -140,8 +161,13 @@ type Runner struct {
 	logs            []LogEntry
 	dataset         analyzer.ScrapeDataset
 	hasDataset      bool
+	rawRows         []analyzer.RawOrderRow
+	rawScrapedAt    time.Time
+	vaTargetDate    string
+	vaPagesScraped  int
 	thisMonthSource string
 	lastMonthSource string
+	activeTabHint   string
 	popupVersion    int
 	scraping        bool
 
@@ -153,12 +179,13 @@ type Runner struct {
 func NewRunner(cfg config.Config, onUpdate func(StatusSnapshot), onComplete func()) *Runner {
 	cfg.Normalize()
 	return &Runner{
-		cfg:        cfg,
-		stage:      StageIdle,
-		message:    "等待启动浏览器...",
-		logs:       make([]LogEntry, 0, 64),
-		onUpdate:   onUpdate,
-		onComplete: onComplete,
+		cfg:          cfg,
+		stage:        StageIdle,
+		message:      "等待启动浏览器...",
+		vaTargetDate: time.Now().Format("2006-01-02"),
+		logs:         make([]LogEntry, 0, 64),
+		onUpdate:     onUpdate,
+		onComplete:   onComplete,
 	}
 }
 
@@ -185,11 +212,28 @@ func (r *Runner) AttachClient(c *cdp.Client) {
 	r.emitUpdate()
 }
 
-// Dataset returns the latest scraped and aggregated dataset.
+// Dataset returns the latest scraped and aggregated regular dataset.
 func (r *Runner) Dataset() (analyzer.ScrapeDataset, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return r.dataset, r.hasDataset
+}
+
+// ValueAddedDataset computes the value-added order dataset for targetDate from cached raw rows.
+func (r *Runner) ValueAddedDataset(targetDate string, allowNonHoliday bool) (analyzer.ValueAddedDataset, bool) {
+	r.mu.RLock()
+	rows := r.rawRows
+	cfg := r.cfg
+	defDate := r.vaTargetDate
+	r.mu.RUnlock()
+
+	if len(rows) == 0 {
+		return analyzer.ValueAddedDataset{}, false
+	}
+	if strings.TrimSpace(targetDate) == "" {
+		targetDate = defDate
+	}
+	return analyzer.FilterValueAddedOrders(rows, targetDate, cfg, allowNonHoliday), true
 }
 
 // Snapshot returns the current status snapshot for the UI.
@@ -208,9 +252,11 @@ func (r *Runner) snapshotLocked() StatusSnapshot {
 		ProgressText:     r.progressText,
 		BrowserConnected: r.client != nil,
 		PopupVersion:     r.popupVersion,
+		ActiveTabHint:    r.activeTabHint,
 		LastError:        r.lastError,
 		Logs:             logsCopy,
 		HasDataset:       r.hasDataset,
+		HasRawRows:       len(r.rawRows) > 0,
 	}
 	if r.hasDataset {
 		snap.DatasetSummary = &DatasetSummaryPayload{
@@ -230,6 +276,31 @@ func (r *Runner) snapshotLocked() StatusSnapshot {
 			TotalValidRows:        r.dataset.TotalValidRows,
 			UniqueMembers:         r.dataset.UniqueMembers,
 			ValidProductsFound:    r.dataset.ValidProductsFound,
+		}
+	}
+	if len(r.rawRows) > 0 {
+		targetDate := r.vaTargetDate
+		if targetDate == "" {
+			targetDate = time.Now().Format("2006-01-02")
+		}
+		va := analyzer.FilterValueAddedOrders(r.rawRows, targetDate, r.cfg, false)
+		scrapedStr := r.rawScrapedAt.Format("2006-01-02 15:04:05")
+		if r.rawScrapedAt.IsZero() {
+			scrapedStr = time.Now().Format("2006-01-02 15:04:05")
+		}
+		snap.ValueAddedSummary = &ValueAddedSummaryPayload{
+			ScrapedAt:       scrapedStr,
+			TargetDate:      va.TargetDate,
+			DateInfo:        va.DateInfo,
+			PagesScraped:    r.vaPagesScraped,
+			TodayRowsCount:  va.TodayRowsCount,
+			MatchedOrders:   va.MatchedOrders,
+			UniqueMembers:   va.UniqueMembers,
+			TotalAmountText: va.TotalAmountText,
+			Slot2005Orders:  va.Slot2005Orders,
+			Slot2005Amount:  analyzer.FormatAmount(va.Slot2005Amount),
+			Slot2105Orders:  va.Slot2105Orders,
+			Slot2105Amount:  analyzer.FormatAmount(va.Slot2105Amount),
 		}
 	}
 	return snap
@@ -278,15 +349,15 @@ func (r *Runner) getClient() (*cdp.Client, error) {
 	c := r.client
 	r.mu.RUnlock()
 	if c == nil {
-		return nil, errors.New("尚未连接到浏览器，请先等待浏览器打开或点击「重新打开后台」")
+		return nil, errors.New("尚未连接到浏览器，请先等待浏览器打开或点击「打开后台」")
 	}
 	return c, nil
 }
 
-// WaitForLoginAndRun polls until manual login completes (detecting "秒级合约管理"), then runs the full workflow.
+// WaitForLoginAndRun polls until manual login completes (detecting "秒级合约管理"), then runs regular scraping.
 func (r *Runner) WaitForLoginAndRun(ctx context.Context) error {
 	cfg := r.Config()
-	r.setState(StageWaitingLogin, "请在打开的浏览器中人工登录后台，登录成功后程序将自动继续...", "等待人工登录")
+	r.setState(StageWaitingLogin, "请在打开的浏览器中人工登录后台，登录成功后程序将自动开始采集...", "等待人工登录")
 	r.addLog("info", fmt.Sprintf("已打开后台 %s，等待人工完成登录...", cfg.TargetURL))
 
 	ticker := time.NewTicker(1200 * time.Millisecond)
@@ -296,7 +367,7 @@ func (r *Runner) WaitForLoginAndRun(ctx context.Context) error {
 		c, err := r.getClient()
 		if err == nil {
 			if r.checkLoggedIn(ctx, c, cfg) {
-				r.addLog("ok", "已检测到人工登录成功，1 秒后自动开始采集...")
+				r.addLog("ok", "已检测到人工登录成功，1 秒后自动开始翻页采集...")
 				select {
 				case <-time.After(1 * time.Second):
 				case <-ctx.Done():
@@ -329,7 +400,48 @@ func (r *Runner) checkLoggedIn(ctx context.Context, c *cdp.Client, cfg config.Co
 	return false
 }
 
-// RunScrape executes the full automation workflow (or skips top/side menu navigation when fromCurrentPage=true).
+// navigateAndRefresh navigates to 期货产品订单结算 (unless fromCurrentPage) and clicks 刷新.
+func (r *Runner) navigateAndRefresh(ctx context.Context, c *cdp.Client, cfg config.Config, fromCurrentPage bool) error {
+	if !fromCurrentPage {
+		r.setState(StageNavigating, fmt.Sprintf("正在点击顶部「%s」...", cfg.TopMenuText), "步骤 1")
+		if err := r.clickWithRetry(ctx, c, cfg.TopMenuText, "top", false, 15*time.Second); err != nil {
+			return fmt.Errorf("未找到顶部菜单「%s」：%w（可手动点进列表页后使用「从当前页采集」）", cfg.TopMenuText, err)
+		}
+		r.addLog("ok", fmt.Sprintf("已点击顶部菜单「%s」", cfg.TopMenuText))
+		sleepCtx(ctx, 900*time.Millisecond)
+
+		r.setState(StageNavigating, fmt.Sprintf("正在点击左侧「%s」...", cfg.SideMenuText), "步骤 2")
+		if err := r.clickWithRetry(ctx, c, cfg.SideMenuText, "sidebar", false, 15*time.Second); err != nil {
+			return fmt.Errorf("未找到左侧菜单「%s」：%w（可手动点进列表页后使用「从当前页采集」）", cfg.SideMenuText, err)
+		}
+		r.addLog("ok", fmt.Sprintf("已点击左侧菜单「%s」", cfg.SideMenuText))
+		sleepCtx(ctx, 1200*time.Millisecond)
+		r.waitNotLoading(ctx, c, 12*time.Second)
+	} else {
+		r.setState(StageNavigating, "从当前页面直接开始采集...", "步骤 2")
+		r.addLog("info", "已跳过菜单导航，直接从当前页面开始采集")
+	}
+
+	if err := r.waitForTable(ctx, c, cfg, 15*time.Second); err != nil {
+		return fmt.Errorf("未检测到订单结算表格：%w", err)
+	}
+
+	r.setState(StageNavigating, fmt.Sprintf("正在点击「%s」按钮...", cfg.RefreshButtonText), "步骤 3")
+	if err := r.clickWithRetry(ctx, c, cfg.RefreshButtonText, "main", true, 5*time.Second); err != nil {
+		r.addLog("warn", fmt.Sprintf("未找到独立「%s」按钮（%v），直接继续切换日期筛选", cfg.RefreshButtonText, err))
+	} else {
+		r.addLog("ok", fmt.Sprintf("已点击「%s」按钮", cfg.RefreshButtonText))
+		sleepCtx(ctx, time.Duration(cfg.PageWaitMs)*time.Millisecond)
+		r.waitNotLoading(ctx, c, 12*time.Second)
+	}
+
+	if cfg.AutoMaximizePageSize {
+		r.tryMaximizePageSize(ctx, c, cfg)
+	}
+	return nil
+}
+
+// RunScrape executes the full pure-pagination workflow for regular 本月 + 上月 checking.
 func (r *Runner) RunScrape(ctx context.Context, fromCurrentPage bool) error {
 	r.mu.Lock()
 	if r.scraping {
@@ -351,72 +463,134 @@ func (r *Runner) RunScrape(ctx context.Context, fromCurrentPage bool) error {
 	}
 	cfg := r.Config()
 
-	if !fromCurrentPage {
-		r.setState(StageNavigating, fmt.Sprintf("正在点击顶部「%s」...", cfg.TopMenuText), "步骤 1/5")
-		if err := r.clickWithRetry(ctx, c, cfg.TopMenuText, "top", false, 15*time.Second); err != nil {
-			r.fail(fmt.Errorf("未找到顶部菜单「%s」：%w（可手动点进列表页后使用「从当前页直接采集」）", cfg.TopMenuText, err))
-			return err
-		}
-		r.addLog("ok", fmt.Sprintf("已点击顶部菜单「%s」", cfg.TopMenuText))
-		sleepCtx(ctx, 900*time.Millisecond)
-
-		r.setState(StageNavigating, fmt.Sprintf("正在点击左侧「%s」...", cfg.SideMenuText), "步骤 2/5")
-		if err := r.clickWithRetry(ctx, c, cfg.SideMenuText, "sidebar", false, 15*time.Second); err != nil {
-			r.fail(fmt.Errorf("未找到左侧菜单「%s」：%w（可手动点进列表页后使用「从当前页直接采集」）", cfg.SideMenuText, err))
-			return err
-		}
-		r.addLog("ok", fmt.Sprintf("已点击左侧菜单「%s」", cfg.SideMenuText))
-		sleepCtx(ctx, 1200*time.Millisecond)
-		r.waitNotLoading(ctx, c, 12*time.Second)
-	} else {
-		r.setState(StageNavigating, "从当前页面直接开始采集...", "步骤 2/5")
-		r.addLog("info", "已跳过菜单导航，直接从当前页面开始采集")
-	}
-
-	// Wait until the order table exists in some visible frame
-	if err := r.waitForTable(ctx, c, cfg, 15*time.Second); err != nil {
-		r.fail(fmt.Errorf("未检测到订单结算表格：%w", err))
+	if err := r.navigateAndRefresh(ctx, c, cfg, fromCurrentPage); err != nil {
+		r.fail(err)
 		return err
 	}
 
-	// Step 3: Click 刷新
-	r.setState(StageNavigating, fmt.Sprintf("正在点击「%s」按钮...", cfg.RefreshButtonText), "步骤 3/5")
-	if err := r.clickWithRetry(ctx, c, cfg.RefreshButtonText, "main", true, 5*time.Second); err != nil {
-		r.addLog("warn", fmt.Sprintf("未找到独立「%s」按钮（%v），直接继续点击「%s」刷新数据", cfg.RefreshButtonText, err, cfg.ThisMonthButtonText))
-	} else {
-		r.addLog("ok", fmt.Sprintf("已点击「%s」按钮", cfg.RefreshButtonText))
-		sleepCtx(ctx, time.Duration(cfg.PageWaitMs)*time.Millisecond)
-		r.waitNotLoading(ctx, c, 12*time.Second)
-	}
-
-	// Only maximize page size up front when running in pagination-only mode
-	if cfg.ScrapeMode == "pagination" && cfg.AutoMaximizePageSize {
-		r.tryMaximizePageSize(ctx, c, cfg)
-	}
-
-	// Step 4: Click 本月 and collect (export-first or pagination)
-	r.setState(StageScrapingThisMonth, fmt.Sprintf("正在采集「%s」全部订单...", cfg.ThisMonthButtonText), "步骤 4/5")
-	thisRows, thisPages, thisSource, err := r.scrapeMonth(ctx, c, cfg, cfg.ThisMonthButtonText, StageScrapingThisMonth)
+	// Step 4: Click 本月 and paginate ALL pages
+	r.setState(StageScrapingThisMonth, fmt.Sprintf("正在翻页采集「%s」全部订单...", cfg.ThisMonthButtonText), "步骤 4/5")
+	thisRows, thisPages, err := r.scrapeMonthPagination(ctx, c, cfg, cfg.ThisMonthButtonText, StageScrapingThisMonth, "")
 	if err != nil {
 		r.fail(fmt.Errorf("采集「%s」失败：%w", cfg.ThisMonthButtonText, err))
 		return err
 	}
-	r.addLog("ok", fmt.Sprintf("「%s」采集完成（%s）：共 %d 页/批，原始订单 %d 条", cfg.ThisMonthButtonText, thisSource, thisPages, len(thisRows)))
+	r.addLog("ok", fmt.Sprintf("「%s」翻页采集完成：共 %d 页，原始订单 %d 条", cfg.ThisMonthButtonText, thisPages, len(thisRows)))
 
-	// Step 5: Click 上月 and collect (export-first or pagination)
-	r.setState(StageScrapingLastMonth, fmt.Sprintf("正在采集「%s」全部订单...", cfg.LastMonthButtonText), "步骤 5/5")
-	lastRows, lastPages, lastSource, err := r.scrapeMonth(ctx, c, cfg, cfg.LastMonthButtonText, StageScrapingLastMonth)
+	// Step 5: Click 上月 and paginate ALL pages
+	r.setState(StageScrapingLastMonth, fmt.Sprintf("正在翻页采集「%s」全部订单...", cfg.LastMonthButtonText), "步骤 5/5")
+	lastRows, lastPages, err := r.scrapeMonthPagination(ctx, c, cfg, cfg.LastMonthButtonText, StageScrapingLastMonth, "")
 	if err != nil {
 		r.fail(fmt.Errorf("采集「%s」失败：%w", cfg.LastMonthButtonText, err))
 		return err
 	}
-	r.addLog("ok", fmt.Sprintf("「%s」采集完成（%s）：共 %d 页/批，原始订单 %d 条", cfg.LastMonthButtonText, lastSource, lastPages, len(lastRows)))
+	r.addLog("ok", fmt.Sprintf("「%s」翻页采集完成：共 %d 页，原始订单 %d 条", cfg.LastMonthButtonText, lastPages, len(lastRows)))
 
 	allRaw := make([]analyzer.RawOrderRow, 0, len(thisRows)+len(lastRows))
 	allRaw = append(allRaw, thisRows...)
 	allRaw = append(allRaw, lastRows...)
 
-	r.finalizeDataset(allRaw, cfg, thisPages, lastPages, thisSource, lastSource)
+	r.finalizeDataset(allRaw, cfg, thisPages, lastPages, "翻页抓取", "翻页抓取")
+	return nil
+}
+
+// RunScrapeTodayValueAdded performs a fast, pure-pagination scrape focused ONLY on targetDate (default: today)
+// for the Value-Added Order (20:05 & 21:05) stealer audit, using Today button or Date Early-Stop on 本月.
+func (r *Runner) RunScrapeTodayValueAdded(ctx context.Context, fromCurrentPage bool, targetDate string) error {
+	r.mu.Lock()
+	if r.scraping {
+		r.mu.Unlock()
+		return errors.New("当前正在采集中，请等待本次采集完成")
+	}
+	r.scraping = true
+	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		r.scraping = false
+		r.mu.Unlock()
+	}()
+
+	c, err := r.getClient()
+	if err != nil {
+		r.fail(err)
+		return err
+	}
+	cfg := r.Config()
+
+	targetDate = strings.TrimSpace(targetDate)
+	if targetDate == "" {
+		targetDate = time.Now().Format("2006-01-02")
+	} else if d := analyzer.ExtractDatePart(targetDate); d != "" {
+		targetDate = d
+	}
+
+	dateInfo := analyzer.CheckValueAddedDate(targetDate, cfg.CustomHolidays)
+	r.addLog("info", fmt.Sprintf("💎 开始采集当天增值订单（目标日期：%s）", dateInfo.SummaryText))
+
+	if err := r.navigateAndRefresh(ctx, c, cfg, fromCurrentPage); err != nil {
+		r.fail(err)
+		return err
+	}
+
+	// Fast path 1: try clicking a "今日/今天/当日" shortcut button if one exists on the page
+	todayBtnMatched := ""
+	beforeTbl, _ := r.extractBestTable(ctx, c, cfg)
+	beforeFP := beforeTbl.PageFingerprint
+	for _, btnText := range cfg.TodayButtonTexts {
+		if err := r.clickWithRetry(ctx, c, btnText, "main", false, 900*time.Millisecond); err == nil {
+			todayBtnMatched = btnText
+			r.addLog("ok", fmt.Sprintf("已点击页面快捷按钮「%s」，仅抓取当天分页...", btnText))
+			r.waitForTableRefresh(ctx, c, cfg, beforeFP, 3500*time.Millisecond)
+			r.waitNotLoading(ctx, c, 15*time.Second)
+			break
+		}
+	}
+
+	var rows []analyzer.RawOrderRow
+	var pages int
+	if todayBtnMatched != "" {
+		rows, pages, err = r.paginateCurrentTable(ctx, c, cfg, todayBtnMatched, StageScrapingValueAdded, targetDate)
+	} else {
+		r.addLog("info", fmt.Sprintf("页面未发现独立「今日」按钮，切换「%s」并启用日期早停（仅翻到 %s 当天即停）...", cfg.ThisMonthButtonText, targetDate))
+		rows, pages, err = r.scrapeMonthPagination(ctx, c, cfg, cfg.ThisMonthButtonText, StageScrapingValueAdded, targetDate)
+	}
+	if err != nil {
+		r.fail(fmt.Errorf("采集当天增值订单失败：%w", err))
+		return err
+	}
+
+	now := time.Now()
+	va := analyzer.FilterValueAddedOrders(rows, targetDate, cfg, false)
+
+	r.mu.Lock()
+	r.rawRows = rows
+	r.rawScrapedAt = now
+	r.vaTargetDate = targetDate
+	r.vaPagesScraped = pages
+	r.activeTabHint = "valueAdded"
+	r.popupVersion++
+	r.stage = StageCompleted
+	r.lastError = ""
+	if !dateInfo.Eligible {
+		r.message = fmt.Sprintf("已完成 %s 当天扫描（%d 页/%d 条），注意当天为%s（非周末/节假日），如需强制核查可在增值页勾选「允许查非节假日」。",
+			targetDate, pages, len(rows), dateInfo.WeekdayName)
+	} else {
+		r.message = fmt.Sprintf("💎 增值订单采集完成！%s 共命中 20:05/21:05 订单 %d 笔（%d 人，总交易金额 %s），请粘贴白名单核查偷跟！",
+			dateInfo.SummaryText, va.MatchedOrders, va.UniqueMembers, va.TotalAmountText)
+	}
+	r.progressText = fmt.Sprintf("增值订单 %d 笔（%d 人 · 金额 %s）", va.MatchedOrders, va.UniqueMembers, va.TotalAmountText)
+	snap := r.snapshotLocked()
+	r.mu.Unlock()
+
+	r.addLog("ok", fmt.Sprintf("💎 当天增值订单采集完毕：共翻 %d 页，当天订单 %d 条，命中 20:05/21:05 共 %d 笔（%d 人，交易金额 %s）",
+		pages, va.TodayRowsCount, va.MatchedOrders, va.UniqueMembers, va.TotalAmountText))
+
+	if r.onUpdate != nil {
+		r.onUpdate(snap)
+	}
+	if r.onComplete != nil {
+		r.onComplete()
+	}
 	return nil
 }
 
@@ -426,8 +600,13 @@ func (r *Runner) finalizeDataset(allRaw []analyzer.RawOrderRow, cfg config.Confi
 	r.mu.Lock()
 	r.dataset = ds
 	r.hasDataset = true
+	r.rawRows = allRaw
+	r.rawScrapedAt = ds.ScrapedAt
+	r.vaTargetDate = time.Now().Format("2006-01-02")
+	r.vaPagesScraped = thisPages
 	r.thisMonthSource = thisSource
 	r.lastMonthSource = lastSource
+	r.activeTabHint = "checker"
 	r.popupVersion++
 	r.stage = StageCompleted
 	r.lastError = ""
@@ -457,7 +636,6 @@ func (r *Runner) ImportLocalFiles(files []ImportedFile) (analyzer.ScrapeDataset,
 	cfg := r.Config()
 	var allRaw []analyzer.RawOrderRow
 
-	// Track whether filenames explicitly carry 本月/上月 tags
 	unlabeledRows := make([]analyzer.RawOrderRow, 0)
 	for _, f := range files {
 		label := ""
@@ -479,7 +657,6 @@ func (r *Runner) ImportLocalFiles(files []ImportedFile) (analyzer.ScrapeDataset,
 		}
 	}
 
-	// Infer 本月 / 上月 from order EndTime YYYY-MM when filenames didn't specify
 	if len(unlabeledRows) > 0 {
 		maxYM := ""
 		for _, row := range unlabeledRows {
@@ -515,44 +692,36 @@ func extractYearMonth(dt string) string {
 	return ""
 }
 
-func (r *Runner) scrapeMonth(ctx context.Context, c *cdp.Client, cfg config.Config, monthLabel string, stage Stage) ([]analyzer.RawOrderRow, int, string, error) {
+// scrapeMonthPagination clicks monthLabel and paginates through pages.
+// When stopBeforeDate (YYYY-MM-DD) is non-empty, pagination stops early as soon as an entire page is strictly older.
+func (r *Runner) scrapeMonthPagination(ctx context.Context, c *cdp.Client, cfg config.Config, monthLabel string, stage Stage, stopBeforeDate string) ([]analyzer.RawOrderRow, int, error) {
 	beforeTbl, _ := r.extractBestTable(ctx, c, cfg)
 	beforeFP := beforeTbl.PageFingerprint
 
 	if err := r.clickWithRetry(ctx, c, monthLabel, "main", false, 10*time.Second); err != nil {
-		return nil, 0, "", fmt.Errorf("未找到「%s」按钮：%w", monthLabel, err)
+		return nil, 0, fmt.Errorf("未找到「%s」按钮：%w", monthLabel, err)
 	}
 	r.addLog("info", fmt.Sprintf("已点击「%s」，等待列表数据加载...", monthLabel))
 
-	// Wait for loading transition or table data update (gracefully continues if month was already active)
 	r.waitForTableRefresh(ctx, c, cfg, beforeFP, 3500*time.Millisecond)
 	r.waitNotLoading(ctx, c, 15*time.Second)
 
-	tbl, err := r.extractBestTable(ctx, c, cfg)
-	if err != nil {
-		return nil, 0, "", err
-	}
+	return r.paginateCurrentTable(ctx, c, cfg, monthLabel, stage, stopBeforeDate)
+}
 
-	// Fast path: Export-First mode (downloads full .xlsx/.csv via 导出 button in seconds!)
-	if cfg.ScrapeMode == "export_first" {
-		expRows, expErr := r.tryScrapeMonthByExport(ctx, c, cfg, monthLabel, stage, tbl.Pagination.TotalItems, len(tbl.Rows))
-		if expErr == nil {
-			return expRows, 1, "导出文件", nil
-		}
-		r.addLog("warn", fmt.Sprintf("「%s」导出模式未生效（%v），自动降级为逐页翻页抓全...", monthLabel, expErr))
-	}
-
-	// Fallback / Pagination mode
+func (r *Runner) paginateCurrentTable(ctx context.Context, c *cdp.Client, cfg config.Config, label string, stage Stage, stopBeforeDate string) ([]analyzer.RawOrderRow, int, error) {
 	if cfg.AutoMaximizePageSize {
 		r.tryMaximizePageSize(ctx, c, cfg)
-		if refreshed, rErr := r.extractBestTable(ctx, c, cfg); rErr == nil {
-			tbl = refreshed
-		}
+	}
+
+	tbl, err := r.extractBestTable(ctx, c, cfg)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	// Ensure we start from Page 1 (important when switching from 本月 page N to 上月!)
 	if tbl.Pagination.CurrentPage > 1 {
-		r.addLog("info", fmt.Sprintf("「%s」当前停留在第 %d 页，正在自动回到第 1 页...", monthLabel, tbl.Pagination.CurrentPage))
+		r.addLog("info", fmt.Sprintf("「%s」当前停留在第 %d 页，正在自动回到第 1 页...", label, tbl.Pagination.CurrentPage))
 		prevFP := tbl.PageFingerprint
 		if clicked := r.clickPagination(ctx, c, "first"); clicked {
 			r.waitForPageChange(ctx, c, cfg, tbl.Pagination.CurrentPage, prevFP, 10*time.Second)
@@ -566,13 +735,13 @@ func (r *Runner) scrapeMonth(ctx context.Context, c *cdp.Client, cfg config.Conf
 
 	for pageIter := 1; pageIter <= cfg.MaxPagesPerMonth; pageIter++ {
 		if ctx.Err() != nil {
-			return nil, pagesScraped, "翻页抓取", ctx.Err()
+			return nil, pagesScraped, ctx.Err()
 		}
 		r.waitNotLoading(ctx, c, 15*time.Second)
 
 		tbl, err := r.extractBestTable(ctx, c, cfg)
 		if err != nil {
-			return nil, pagesScraped, "翻页抓取", err
+			return nil, pagesScraped, err
 		}
 
 		curPage := tbl.Pagination.CurrentPage
@@ -584,9 +753,8 @@ func (r *Runner) scrapeMonth(ctx context.Context, c *cdp.Client, cfg config.Conf
 				tbl.Framework, tbl.ColMap, tbl.Pagination.TotalItems))
 		}
 
-		// Guard against re-reading the exact same page if pagination stalled
 		if pageIter > 1 && tbl.PageFingerprint == lastFP && curPage == lastPageNum {
-			r.addLog("warn", fmt.Sprintf("「%s」第 %d 页内容未变化，停止翻页防止重复", monthLabel, curPage))
+			r.addLog("warn", fmt.Sprintf("「%s」第 %d 页内容未变化，停止翻页防止重复", label, curPage))
 			break
 		}
 
@@ -594,25 +762,43 @@ func (r *Runner) scrapeMonth(ctx context.Context, c *cdp.Client, cfg config.Conf
 		lastFP = tbl.PageFingerprint
 		lastPageNum = curPage
 
+		hasTargetOrNewer := false
+		hasOlderDate := false
+
 		for _, row := range tbl.Rows {
 			allRows = append(allRows, analyzer.RawOrderRow{
-				MonthLabel: monthLabel,
+				MonthLabel: label,
 				PageNum:    curPage,
 				OrderID:    row.OrderID,
 				Account:    row.Account,
 				Product:    row.Product,
 				EndTime:    row.EndTime,
+				Amount:     row.Amount,
 			})
+			if stopBeforeDate != "" {
+				if d := analyzer.ExtractDatePart(row.EndTime); d != "" {
+					if d >= stopBeforeDate {
+						hasTargetOrNewer = true
+					} else {
+						hasOlderDate = true
+					}
+				}
+			}
 		}
 
 		totalHint := ""
 		if tbl.Pagination.TotalPages > 0 {
 			totalHint = fmt.Sprintf(" / %d", tbl.Pagination.TotalPages)
 		}
-		prog := fmt.Sprintf("【%s】第 %d%s 页（累计抓 %d 条）", monthLabel, curPage, totalHint, len(allRows))
-		r.setState(stage, fmt.Sprintf("正在采集「%s」数据...", monthLabel), prog)
+		prog := fmt.Sprintf("【%s】第 %d%s 页（累计抓 %d 条）", label, curPage, totalHint, len(allRows))
+		r.setState(stage, fmt.Sprintf("正在翻页采集「%s」数据...", label), prog)
 
-		// Stop if no more pages
+		// Date Early-Stop: if every dated row on this page is strictly earlier than targetDate, stop immediately!
+		if stopBeforeDate != "" && hasOlderDate && !hasTargetOrNewer {
+			r.addLog("ok", fmt.Sprintf("⚡ 第 %d 页整页订单均早于 %s，触发日期早停（跳过后续历史页）！", curPage, stopBeforeDate))
+			break
+		}
+
 		if !tbl.Pagination.HasNext {
 			break
 		}
@@ -623,95 +809,17 @@ func (r *Runner) scrapeMonth(ctx context.Context, c *cdp.Client, cfg config.Conf
 			break
 		}
 
-		// Advance to next page
 		if !r.clickPagination(ctx, c, "next") {
 			break
 		}
 		changed := r.waitForPageChange(ctx, c, cfg, curPage, lastFP, 12*time.Second)
 		if !changed {
-			r.addLog("warn", fmt.Sprintf("「%s」点击下一页后内容未更新，视为已到末页", monthLabel))
+			r.addLog("warn", fmt.Sprintf("「%s」点击下一页后内容未更新，视为已到末页", label))
 			break
 		}
 	}
 
-	return allRows, pagesScraped, "翻页抓取", nil
-}
-
-func (r *Runner) tryScrapeMonthByExport(ctx context.Context, c *cdp.Client, cfg config.Config, monthLabel string, stage Stage, expectedTotal, pageRowCount int) ([]analyzer.RawOrderRow, error) {
-	tmpDir, err := os.MkdirTemp("", "order-export-*")
-	if err != nil {
-		return nil, fmt.Errorf("创建导出临时目录失败: %w", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	if err := c.SetDownloadBehavior(ctx, tmpDir); err != nil {
-		return nil, fmt.Errorf("开启静默下载失败: %w", err)
-	}
-
-	r.setState(stage, fmt.Sprintf("正在通过「%s」按钮极速下载「%s」全部订单...", cfg.ExportButtonText, monthLabel), fmt.Sprintf("【%s】触发导出中", monthLabel))
-	if err := r.clickWithRetry(ctx, c, cfg.ExportButtonText, "main", false, 5*time.Second); err != nil {
-		return nil, fmt.Errorf("未找到「%s」按钮: %w", cfg.ExportButtonText, err)
-	}
-	r.addLog("info", fmt.Sprintf("已点击「%s」按钮，检测确认弹窗并等待「%s」文档下载...", cfg.ExportButtonText, monthLabel))
-
-	// Check up to 1.8s for an optional RuoYi/ElementUI confirm dialog ("是否确认导出...?")
-	for i := 0; i < 7; i++ {
-		if c.DownloadStarted() {
-			break
-		}
-		if r.clickConfirmExportDialog(ctx, c) {
-			r.addLog("ok", "已自动点击导出确认弹窗「确定」")
-			break
-		}
-		if !sleepCtx(ctx, 250*time.Millisecond) {
-			return nil, ctx.Err()
-		}
-	}
-
-	timeout := time.Duration(cfg.ExportTimeoutSec) * time.Second
-	filePath, err := c.WaitForDownload(ctx, tmpDir, timeout, func(elapsed time.Duration) {
-		r.setState(stage, fmt.Sprintf("正在等待「%s」导出文档下载完成...", monthLabel), fmt.Sprintf("【%s】下载中 %ds", monthLabel, int(elapsed.Seconds())))
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Ensure any RuoYi full-screen "正在下载数据" overlay clears before next interaction
-	r.waitNotLoading(ctx, c, 8*time.Second)
-
-	res, err := parser.ParseSpreadsheetFile(filePath, monthLabel, cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	// Completeness guard: detect backends that only export the currently visible page instead of all pages
-	if expectedTotal > 0 && len(res.Rows) == 0 {
-		return nil, fmt.Errorf("导出文件无有效数据行（页面显示共 %d 条）", expectedTotal)
-	}
-	if expectedTotal > pageRowCount && expectedTotal > 0 {
-		if (len(res.Rows) < expectedTotal*8/10 && len(res.Rows) <= pageRowCount+2) ||
-			(expectedTotal > 50 && len(res.Rows) < expectedTotal/2) {
-			return nil, fmt.Errorf("导出文件仅含 %d 条，远少于列表总计 %d 条（疑似仅导出当前页）", len(res.Rows), expectedTotal)
-		}
-	}
-
-	r.addLog("ok", fmt.Sprintf("⚡「%s」通过导出文档(%s)极速解析完成：共 %d 条原始订单（表头列映射=%v）",
-		monthLabel, res.Format, len(res.Rows), res.ColMap))
-	return res.Rows, nil
-}
-
-func (r *Runner) clickConfirmExportDialog(ctx context.Context, c *cdp.Client) bool {
-	script := buildConfirmExportDialogScript()
-	for _, cid := range r.evalContextIDs(c) {
-		evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		var res clickResult
-		err := c.EvalJSON(evalCtx, cid, script, &res)
-		cancel()
-		if err == nil && res.Clicked {
-			return true
-		}
-	}
-	return false
+	return allRows, pagesScraped, nil
 }
 
 func (r *Runner) tryMaximizePageSize(ctx context.Context, c *cdp.Client, cfg config.Config) {
@@ -722,7 +830,7 @@ func (r *Runner) tryMaximizePageSize(ctx context.Context, c *cdp.Client, cfg con
 		err := c.EvalJSON(evalCtx, cid, script, &res)
 		cancel()
 		if err == nil && res.Changed {
-			r.addLog("ok", fmt.Sprintf("已自动切换每页条数为「%s」以加速全页抓取", res.Selected))
+			r.addLog("ok", fmt.Sprintf("已自动切换每页条数为「%s」以加速翻页抓取", res.Selected))
 			sleepCtx(ctx, time.Duration(cfg.PageWaitMs)*time.Millisecond)
 			r.waitNotLoading(ctx, c, 12*time.Second)
 			return
@@ -747,7 +855,7 @@ func (r *Runner) clickWithRetry(ctx context.Context, c *cdp.Client, text, zone s
 		if time.Now().After(deadline) {
 			return fmt.Errorf("超过 %v 未找到可点击元素「%s」", timeout.Round(time.Second), text)
 		}
-		if !sleepCtx(ctx, 400*time.Millisecond) {
+		if !sleepCtx(ctx, 350*time.Millisecond) {
 			return ctx.Err()
 		}
 	}
@@ -817,6 +925,9 @@ func scoreTable(t tableExtractResult) int {
 	if t.ColMap["endTime"] >= 0 {
 		score += 50
 	}
+	if t.ColMap["amount"] >= 0 {
+		score += 20
+	}
 	return score
 }
 
@@ -845,7 +956,6 @@ func (r *Runner) waitNotLoading(ctx context.Context, c *cdp.Client, timeout time
 }
 
 func (r *Runner) waitForTableRefresh(ctx context.Context, c *cdp.Client, cfg config.Config, prevFP string, maxWait time.Duration) {
-	// Brief initial wait so async XHR & loading mask have time to trigger
 	sleepCtx(ctx, time.Duration(cfg.PageWaitMs)*time.Millisecond)
 	r.waitNotLoading(ctx, c, 12*time.Second)
 

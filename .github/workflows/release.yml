@@ -62,14 +62,19 @@ jobs:
 
           1. 解压后双击「期货跟单核对助手.exe」即可运行（无需安装任何运行库）。
           2. 首次运行请点击右上角「⚙ 规则设置」填写你的后台网址并保存（自动保存至同目录 config.json）。
-          3. 在自动打开的 Edge/Chrome 中人工完成登录，程序将自动导出并解析本月与上月全量 .xlsx，
-             排除 BTC/ETH/DOGE、精确匹配 13:10:15 与 19:10:15，完成后自动置顶弹出账号粘贴核对窗口。
+          3. 在自动打开的 Edge/Chrome 中人工完成登录：
+             - 【常规跟单核对】自动翻页采集本月与上月全量结算订单（不触发无权限的导出按钮，
+               自动切换最大每页条数加速），排除 BTC/ETH/DOGE、精确匹配 13:10:15 与 19:10:15，
+               完成后自动置顶弹出账号粘贴核对窗口。
+             - 【💎 增值订单查询】仅查询当天结果（限周六、周日及中国法定节假日），极速采集当天
+               结束时间 20:05 与 21:05 整分钟全产品订单并统计「交易金额」，粘贴合规白名单手机号后
+               自动计算「偷跟增值订单」会员账号与偷跟金额。
           4. 后续版本可在软件内点击「⬆ 检查更新」→「一键在线更新并重启」，自动保留本地 config.json。
           EOF
           python3 -c "
           import zipfile, os
           os.chdir('dist')
-          name = '期货跟单核对助手_${TAG}_Windows版.zip'
+          name = 'contract-order-checker-${TAG}-win64.zip'
           with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as zf:
               zf.write('期货跟单核对助手.exe')
               zf.write('使用说明.txt')
@@ -85,13 +90,13 @@ jobs:
             gh release upload "$TAG" \
               "dist/contract-order-checker-win64.exe" \
               "dist/latest.json" \
-              "dist/期货跟单核对助手_${TAG}_Windows版.zip" \
+              "dist/contract-order-checker-${TAG}-win64.zip" \
               --clobber
           else
             gh release create "$TAG" \
               "dist/contract-order-checker-win64.exe" \
               "dist/latest.json" \
-              "dist/期货跟单核对助手_${TAG}_Windows版.zip" \
+              "dist/contract-order-checker-${TAG}-win64.zip" \
               --title "期货跟单核对助手 ${TAG}" \
-              --notes "自动构建发布 ${TAG}（支持软件内免 Token 一键在线更新与 SHA-256 校验，更新自动保留本机 config.json）。"
+              --notes "自动构建发布 ${TAG}：纯翻页识别（不点击导出）、新增周六/周日及中国法定节假日当天「💎 增值订单查询（20:05/21:05 偷跟核查与交易金额统计）」，支持软件内免 Token 一键在线更新与 SHA-256 校验，更新自动保留本机 config.json。"
           fi
