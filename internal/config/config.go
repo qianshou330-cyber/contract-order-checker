@@ -16,6 +16,7 @@ const DefaultUpdateRepo = "qianshou330-cyber/contract-order-checker"
 type Config struct {
 	TargetURL            string   `json:"target_url"`
 	ScrapeMode           string   `json:"scrape_mode"` // "pagination" (pure pagination; auto-migrated from legacy "export_first")
+	AutoScrapeAfterLogin bool     `json:"auto_scrape_after_login"`
 	TopMenuText          string   `json:"top_menu_text"`
 	SideMenuText         string   `json:"side_menu_text"`
 	RefreshButtonText    string   `json:"refresh_button_text"`
@@ -46,6 +47,7 @@ func Default() Config {
 	return Config{
 		TargetURL:            "",
 		ScrapeMode:           "pagination",
+		AutoScrapeAfterLogin: false,
 		TopMenuText:          "秒级合约管理",
 		SideMenuText:         "期货产品订单结算",
 		RefreshButtonText:    "刷新",

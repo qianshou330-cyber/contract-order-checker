@@ -147,6 +147,7 @@ body {
   flex-shrink: 0;
 }
 .status-dot.waiting { background: #f59e0b; box-shadow: 0 0 0 4px rgba(245, 158, 11, 0.2); }
+.status-dot.ready { background: #10b981; box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.22); }
 .status-dot.working { background: #2563eb; animation: pulse 1.2s infinite; }
 .status-dot.done { background: #059669; }
 .status-dot.error { background: #dc2626; }
@@ -162,6 +163,7 @@ body {
   background: #e2e8f0; color: #334155;
 }
 .status-badge.waiting { background: var(--amber-soft); color: var(--amber); }
+.status-badge.ready { background: #d1fae5; color: #047857; }
 .status-badge.working { background: var(--blue-soft); color: var(--blue); }
 .status-badge.done { background: var(--green-soft); color: var(--green); }
 .status-badge.error { background: var(--red-soft); color: var(--red); }

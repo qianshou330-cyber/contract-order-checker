@@ -13,16 +13,15 @@
       <div class="brand">
         <div class="brand-icon">📊</div>
         <div>
-          <div class="brand-title">期货跟单核对助手 <span id="versionBadge" class="version-pill">v2.2</span></div>
-          <div class="brand-sub">纯翻页智能采集 · 常规跟单核对（13:10:15/19:10:15）· 增值订单偷跟核查（周末/节假日 20:05/21:05）</div>
+          <div class="brand-title">期货跟单核对助手 <span id="versionBadge" class="version-pill">v2.2.1</span></div>
+          <div class="brand-sub">纯翻页智能采集 · 登录后按需触发 · 常规跟单核对（13:10:15/19:10:15）· 增值订单偷跟核查（周末/节假日 20:05/21:05）</div>
         </div>
       </div>
 
       <div class="topbar-actions">
-        <button id="btnStartLogin" class="btn btn-primary" title="如果已经登录但未自动触发，可点此立即开始常规采集">▶ 我已登录，开始采集</button>
-        <button id="btnScrapeValueAdded" class="btn btn-violet" title="极速只查当天（周末/法定节假日）20:05 与 21:05 的增值订单，用于反查偷跟与偷跟金额">💎 采集当天增值订单</button>
+        <button id="btnScrapeValueAdded" class="btn btn-violet" title="登录后台后点击：仅极速采集当天（周六/周日/法定节假日）20:05 与 21:05 增值订单，绝不翻上月">💎 采集当天增值订单</button>
+        <button id="btnScrapeMonthly" class="btn btn-primary" title="登录后台后点击：按需翻页采集本月与上月全量结算订单（常规 13:10:15 / 19:10:15 跟单核对）">📋 采集本月+上月</button>
         <button id="btnScrapeCurrent" class="btn btn-soft" title="如果你已手动点进期货产品订单结算页面，点此直接开始翻页抓本月+上月">⚡ 从当前页采集</button>
-        <button id="btnRescrape" class="btn btn-soft" title="重新翻页采集本月+上月全量订单">🔄 重新采集</button>
         <button id="btnImportExcel" class="btn btn-ghost" title="备用：直接导入本地 .xlsx 或 .csv 文件统计">📂 导入 Excel</button>
         <input type="file" id="importFileInput" class="hidden" multiple accept=".xlsx,.csv,.xls" />
         <button id="btnReopenBrowser" class="btn btn-ghost" title="如果后台浏览器被不小心关闭，可重新拉起">🌐 打开后台</button>
@@ -442,6 +441,10 @@
         <label class="checkbox-field">
           <input type="checkbox" id="cfgAutoMaxPageSize" />
           <span>自动将每页条数切换至最大（如 100 条/页），大幅减少翻页次数</span>
+        </label>
+        <label class="checkbox-field">
+          <input type="checkbox" id="cfgAutoScrapeAfterLogin" />
+          <span>登录后台后自动采集本月+上月数据（默认关闭，推荐登录后按需点击「💎 采集当天增值订单」或「📋 采集本月+上月」）</span>
         </label>
         <div class="form-row-2">
           <label class="form-row">

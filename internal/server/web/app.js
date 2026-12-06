@@ -82,6 +82,7 @@
   function stageMeta(stage) {
     switch (stage) {
       case 'waiting_login': return { label: '等待登录', cls: 'waiting' };
+      case 'logged_in_ready': return { label: '已登录 · 待命', cls: 'ready' };
       case 'launching':
       case 'navigating':
       case 'scraping_this_month':
@@ -103,8 +104,6 @@
     badge.textContent = meta.label;
     $('statusMsg').textContent = snap.message || '';
     $('progressPill').textContent = snap.progress_text || '';
-
-    $('btnStartLogin').classList.toggle('hidden', snap.stage !== 'waiting_login');
 
     // Regular dataset summary strip
     const ds = snap.dataset_summary;
@@ -618,6 +617,7 @@
     $('cfgDefaultMax').value = c.default_max_count || 10;
     $('cfgPageWaitMs').value = c.page_wait_ms || 500;
     $('cfgAutoMaxPageSize').checked = !!c.auto_maximize_page_size;
+    $('cfgAutoScrapeAfterLogin').checked = !!c.auto_scrape_after_login;
     $('cfgUpdateRepo').value = c.update_repo || '';
     $('cfgAutoCheckUpdate').checked = c.auto_check_update !== false;
     $('cfgBrowserPath').value = c.browser_path || '';
@@ -628,6 +628,7 @@
     const next = Object.assign({}, state.config || {}, {
       target_url: $('cfgTargetURL').value.trim(),
       scrape_mode: 'pagination',
+      auto_scrape_after_login: $('cfgAutoScrapeAfterLogin').checked,
       top_menu_text: $('cfgTopMenu').value.trim(),
       side_menu_text: $('cfgSideMenu').value.trim(),
       refresh_button_text: $('cfgRefreshBtn').value.trim(),
@@ -829,28 +830,23 @@
   function bindEvents() {
     $('btnToggleLog').addEventListener('click', () => setLogExpanded(!state.logExpanded));
 
-    $('btnStartLogin').addEventListener('click', async () => {
-      try {
-        await api('/api/action/start-after-login', { method: 'POST' });
-        showToast('已开始常规翻页采集...');
-      } catch (e) { showToast(e.message); }
-    });
-
     $('btnScrapeValueAdded').addEventListener('click', () => triggerValueAddedScrape(false));
     $('btnVaScrapeFull').addEventListener('click', () => triggerValueAddedScrape(false));
     $('btnVaScrapeCurrent').addEventListener('click', () => triggerValueAddedScrape(true));
 
-    $('btnScrapeCurrent').addEventListener('click', async () => {
+    $('btnScrapeMonthly').addEventListener('click', async () => {
       try {
-        await api('/api/action/scrape-current-page', { method: 'POST' });
-        showToast('正在从当前页面直接翻页采集本月与上月...');
+        await api('/api/action/rescrape', { method: 'POST' });
+        switchTab('checker');
+        showToast('📋 正在翻页采集本月与上月全量订单...');
       } catch (e) { showToast(e.message); }
     });
 
-    $('btnRescrape').addEventListener('click', async () => {
+    $('btnScrapeCurrent').addEventListener('click', async () => {
       try {
-        await api('/api/action/rescrape', { method: 'POST' });
-        showToast('正在重新翻页采集本月与上月订单...');
+        await api('/api/action/scrape-current-page', { method: 'POST' });
+        switchTab('checker');
+        showToast('正在从当前页面直接翻页采集本月与上月...');
       } catch (e) { showToast(e.message); }
     });
 

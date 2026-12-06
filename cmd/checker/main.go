@@ -348,6 +348,9 @@ func main() {
 			ctrl.popupCheckerWindow()
 		},
 	)
+	runner.SetOnLoggedIn(func() {
+		ctrl.popupCheckerWindow()
+	})
 	ctrl.runner = runner
 
 	var err error

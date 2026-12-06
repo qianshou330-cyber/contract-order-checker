@@ -4,10 +4,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
 
-VERSION="${VERSION:-2.2.0}"
+VERSION="${VERSION:-2.2.1}"
 VERSION="${VERSION#v}"
 REPO="${REPO:-qianshou330-cyber/contract-order-checker}"
-NOTES="${RELEASE_NOTES:-1. 默认回归纯翻页智能采集（不再点击无权限的「导出」按钮，支持自动切换每页最大条数加速翻页）\n2. 新增「💎 增值订单查询（偷跟核查）」：仅查当天（周六/周日及内置2025-2027中国官方法定节假日）结束时间 20:05 与 21:05 全品种订单，支持日期早停极速采集\n3. 粘贴合规白名单后自动反查所有偷跟增值订单人群，按累加「交易金额」降序展示并支持一键复制与导出 Excel}"
+NOTES="${RELEASE_NOTES:-1. 取消登录后自动采集本月与上月数据：手动登录成功后进入「已登录 · 待命」状态并自动置顶窗口\n2. 登录后点击「💎 采集当天增值订单」才会自动采集当天 20:05/21:05 数据（绝不翻上月）；如需常规核对可按需点击「📋 采集本月+上月」\n3. 新增未登录前点击采集的快速防误触提示，顶栏按钮布局更清晰}"
 
 ASSET_NAME="contract-order-checker-win64.exe"
 OUT_ASCII="dist/${ASSET_NAME}"

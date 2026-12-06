@@ -21,6 +21,7 @@ const (
 	StageIdle               Stage = "idle"
 	StageLaunching          Stage = "launching"
 	StageWaitingLogin       Stage = "waiting_login"
+	StageLoggedInReady      Stage = "logged_in_ready"
 	StageNavigating         Stage = "navigating"
 	StageScrapingThisMonth  Stage = "scraping_this_month"
 	StageScrapingLastMonth  Stage = "scraping_last_month"
@@ -172,6 +173,7 @@ type Runner struct {
 	scraping        bool
 
 	onUpdate   func(StatusSnapshot)
+	onLoggedIn func()
 	onComplete func()
 }
 
@@ -187,6 +189,13 @@ func NewRunner(cfg config.Config, onUpdate func(StatusSnapshot), onComplete func
 		onUpdate:     onUpdate,
 		onComplete:   onComplete,
 	}
+}
+
+// SetOnLoggedIn registers an optional callback invoked once manual login succeeds and enters StageLoggedInReady.
+func (r *Runner) SetOnLoggedIn(fn func()) {
+	r.mu.Lock()
+	r.onLoggedIn = fn
+	r.mu.Unlock()
 }
 
 // UpdateConfig replaces the active rules configuration.
@@ -354,10 +363,12 @@ func (r *Runner) getClient() (*cdp.Client, error) {
 	return c, nil
 }
 
-// WaitForLoginAndRun polls until manual login completes (detecting "秒级合约管理"), then runs regular scraping.
+// WaitForLoginAndRun polls until manual login completes (detecting "秒级合约管理").
+// By default (AutoScrapeAfterLogin == false), it enters StageLoggedInReady and waits for the user
+// to click "💎 采集当天增值订单" or "📋 采集本月+上月" manually instead of auto-scraping monthly orders.
 func (r *Runner) WaitForLoginAndRun(ctx context.Context) error {
 	cfg := r.Config()
-	r.setState(StageWaitingLogin, "请在打开的浏览器中人工登录后台，登录成功后程序将自动开始采集...", "等待人工登录")
+	r.setState(StageWaitingLogin, "请在打开的浏览器中人工登录后台，登录成功后请按需点击上方「💎 采集当天增值订单」或「📋 采集本月+上月」...", "等待人工登录")
 	r.addLog("info", fmt.Sprintf("已打开后台 %s，等待人工完成登录...", cfg.TargetURL))
 
 	ticker := time.NewTicker(1200 * time.Millisecond)
@@ -366,8 +377,20 @@ func (r *Runner) WaitForLoginAndRun(ctx context.Context) error {
 	for {
 		c, err := r.getClient()
 		if err == nil {
-			if r.checkLoggedIn(ctx, c, cfg) {
-				r.addLog("ok", "已检测到人工登录成功，1 秒后自动开始翻页采集...")
+			latestCfg := r.Config()
+			if r.checkLoggedIn(ctx, c, latestCfg) {
+				if !latestCfg.AutoScrapeAfterLogin {
+					r.setState(StageLoggedInReady, "已检测到后台登录成功！请点击上方「💎 采集当天增值订单」或「📋 采集本月+上月」按需开始自动采集。", "等待选择采集任务")
+					r.addLog("ok", "✅ 已检测到人工登录成功（已进入待命状态，未自动采集本月/上月数据，请按需点击上方采集按钮）")
+					r.mu.RLock()
+					cb := r.onLoggedIn
+					r.mu.RUnlock()
+					if cb != nil {
+						cb()
+					}
+					return nil
+				}
+				r.addLog("ok", "已检测到人工登录成功（已开启登录后自动采集），1 秒后开始翻页采集本月+上月...")
 				select {
 				case <-time.After(1 * time.Second):
 				case <-ctx.Done():
@@ -400,9 +423,34 @@ func (r *Runner) checkLoggedIn(ctx context.Context, c *cdp.Client, cfg config.Co
 	return false
 }
 
+func (r *Runner) checkOnLoginPage(ctx context.Context, c *cdp.Client, cfg config.Config) bool {
+	script := buildDetectLoginScript(cfg.TopMenuText, cfg.SideMenuText)
+	contexts := r.evalContextIDs(c)
+	hasPwd := false
+	for _, cid := range contexts {
+		evalCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var res loginCheckResult
+		err := c.EvalJSON(evalCtx, cid, script, &res)
+		cancel()
+		if err != nil || !res.VisibleFrame {
+			continue
+		}
+		if res.LoggedIn {
+			return false
+		}
+		if res.HasPasswordInput {
+			hasPwd = true
+		}
+	}
+	return hasPwd
+}
+
 // navigateAndRefresh navigates to 期货产品订单结算 (unless fromCurrentPage) and clicks 刷新.
 func (r *Runner) navigateAndRefresh(ctx context.Context, c *cdp.Client, cfg config.Config, fromCurrentPage bool) error {
 	if !fromCurrentPage {
+		if r.checkOnLoginPage(ctx, c, cfg) {
+			return errors.New("检测到后台尚未完成登录，请先在打开的浏览器中人工登录，再点击采集按钮")
+		}
 		r.setState(StageNavigating, fmt.Sprintf("正在点击顶部「%s」...", cfg.TopMenuText), "步骤 1")
 		if err := r.clickWithRetry(ctx, c, cfg.TopMenuText, "top", false, 15*time.Second); err != nil {
 			return fmt.Errorf("未找到顶部菜单「%s」：%w（可手动点进列表页后使用「从当前页采集」）", cfg.TopMenuText, err)

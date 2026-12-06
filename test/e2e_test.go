@@ -3,6 +3,7 @@ package test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -54,18 +55,62 @@ func TestE2E_RuoYiElementUI_ValueAddedTodayStealers(t *testing.T) {
 		_ = client.Close()
 	}()
 
-	// Simulate login first
-	time.Sleep(500 * time.Millisecond)
-	_ = client.EvalJSON(ctx, 0, `document.getElementById('loginBtn').click()`, nil)
-	time.Sleep(300 * time.Millisecond)
-
+	loggedInCh := make(chan struct{}, 1)
 	completed := make(chan struct{}, 1)
 	runner := scraper.NewRunner(cfg, nil, func() {
 		completed <- struct{}{}
 	})
+	runner.SetOnLoggedIn(func() {
+		loggedInCh <- struct{}{}
+	})
 	runner.AttachClient(client)
 
-	// Scrape ONLY Saturday 2026-12-05 value-added orders
+	// 1. Verify pre-login guard fails fast if user clicks scrape before logging in
+	time.Sleep(400 * time.Millisecond)
+	preStart := time.Now()
+	if err := runner.RunScrapeTodayValueAdded(ctx, false, "2026-12-05"); err == nil || !strings.Contains(err.Error(), "尚未完成登录") {
+		t.Fatalf("expected fast pre-login guard error, got: %v", err)
+	}
+	if time.Since(preStart) > 5*time.Second {
+		t.Fatalf("pre-login guard took too long: %v", time.Since(preStart))
+	}
+
+	// 2. Start WaitForLoginAndRun, perform manual login, and assert ZERO auto-scraping of 本月/上月!
+	waitErrCh := make(chan error, 1)
+	go func() {
+		waitErrCh <- runner.WaitForLoginAndRun(ctx)
+	}()
+	time.Sleep(1200 * time.Millisecond)
+	_ = client.EvalJSON(ctx, 0, `document.getElementById('loginBtn').click()`, nil)
+
+	select {
+	case err := <-waitErrCh:
+		if err != nil {
+			t.Fatalf("WaitForLoginAndRun failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for login ready: %+v", runner.Snapshot())
+	}
+	select {
+	case <-loggedInCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("onLoggedIn callback not invoked after manual login")
+	}
+
+	readySnap := runner.Snapshot()
+	if readySnap.Stage != scraper.StageLoggedInReady {
+		t.Fatalf("expected stage=%s after login, got %s", scraper.StageLoggedInReady, readySnap.Stage)
+	}
+	if readySnap.HasDataset || readySnap.HasRawRows || readySnap.PopupVersion != 0 {
+		t.Fatalf("login must NOT auto-scrape monthly data! got snap=%+v", readySnap)
+	}
+	select {
+	case <-completed:
+		t.Fatalf("onComplete should NOT be invoked on login without clicking scrape")
+	default:
+	}
+
+	// 3. Now user explicitly clicks "💎 采集当天增值订单" -> ONLY today's Saturday 2026-12-05 data is scraped!
 	if err := runner.RunScrapeTodayValueAdded(ctx, false, "2026-12-05"); err != nil {
 		t.Fatalf("RunScrapeTodayValueAdded failed: %v", err)
 	}
@@ -76,11 +121,14 @@ func TestE2E_RuoYiElementUI_ValueAddedTodayStealers(t *testing.T) {
 		t.Fatalf("onComplete callback not invoked")
 	}
 
-	// Verify Export button was NEVER clicked!
+	// Verify Export button was NEVER clicked and regular monthly dataset was STILL never scraped!
 	var exportClicked bool
 	_ = client.EvalJSON(ctx, 0, `!!window.__exportClicked`, &exportClicked)
 	if exportClicked {
 		t.Fatalf("scraper clicked unauthorized Export button!")
+	}
+	if _, hasMonthly := runner.Dataset(); hasMonthly {
+		t.Fatalf("regular monthly dataset should remain empty when only value-added today was triggered")
 	}
 
 	snap := runner.Snapshot()
@@ -158,12 +206,13 @@ func TestE2E_RuoYiElementUI_MultiPageAndLogin(t *testing.T) {
 		_ = client.Close()
 	}()
 
-	completed := make(chan struct{}, 1)
+	completed := make(chan struct{}, 2)
 	runner := scraper.NewRunner(cfg, nil, func() {
 		completed <- struct{}{}
 	})
 	runner.AttachClient(client)
 
+	// 1. Login completes -> stops at StageLoggedInReady without auto-scraping
 	errCh := make(chan error, 1)
 	go func() {
 		errCh <- runner.WaitForLoginAndRun(ctx)
@@ -181,7 +230,16 @@ func TestE2E_RuoYiElementUI_MultiPageAndLogin(t *testing.T) {
 			t.Fatalf("WaitForLoginAndRun failed: %v", err)
 		}
 	case <-ctx.Done():
-		t.Fatalf("timed out waiting for E2E scrape: %+v", runner.Snapshot())
+		t.Fatalf("timed out waiting for E2E login ready: %+v", runner.Snapshot())
+	}
+
+	if snap := runner.Snapshot(); snap.Stage != scraper.StageLoggedInReady || snap.HasDataset {
+		t.Fatalf("expected logged_in_ready with no dataset after login, got stage=%s hasDataset=%v", snap.Stage, snap.HasDataset)
+	}
+
+	// 2. User manually clicks "📋 采集本月+上月" -> runs full pure-pagination scrape
+	if err := runner.RunScrape(ctx, false); err != nil {
+		t.Fatalf("manual RunScrape failed: %v", err)
 	}
 
 	select {
